@@ -9,12 +9,13 @@ local Config = {}
 
 Config.Round = {
 	Intermission = 15,
-	Length = 150,
+	Countdown = 3, -- everyone frozen for 3-2-1-GO
+	Length = 120,
 	FrenzyAt = 30, -- last N seconds: cooldowns halved
 	Results = 6,
-	TagRange = 5.5,
+	TagRange = 6,
 	TagImmunity = 3, -- no instant tag-backs
-	ItStun = 2, -- new It freezes briefly
+	ItStun = 2, -- new It freezes briefly (also the runners' head start)
 	SurviveScorePerSec = 1,
 	TagScore = 25,
 }
@@ -41,7 +42,15 @@ Config.Movement = {
 	WallJumpUp = 55,
 	WallJumpLock = 0.2, -- seconds the wall-jump push can't be steered away
 	SlowMult = 0.45,
+	ItSpeedMult = 1.08, -- slight edge so chases end instead of stalling
+	CoyoteTime = 0.12, -- can still jump this long after running off a ledge
+	JumpBuffer = 0.15, -- a jump pressed this early before landing still fires
+	FlipTime = 0.55,
+	HardLanding = -55, -- fall speed that counts as a hard landing
 }
+
+-- Animation poses the client can report; the server only accepts these.
+Config.Poses = { Run = true, Slide = true, Dash = true, WallRun = true, Glide = true, Flip = true }
 
 export type Element = {
 	Color: Color3,
@@ -107,7 +116,7 @@ StarterPlayer.EnableMouseLockOption = false -- Shift is the dash key
 
 local remotes = Instance.new("Folder")
 remotes.Name = "Remotes"
-for _, name in { "Ability", "PickElement", "Fx" } do
+for _, name in { "Ability", "PickElement", "Fx", "FlowState" } do
 	local r = Instance.new("RemoteEvent")
 	r.Name = name
 	r.Parent = remotes
@@ -671,6 +680,17 @@ function PlayerService.init(remotes: Folder)
 			p:SetAttribute("Element", name)
 		end
 	end)
+	-- Movement pose for the procedural animations: copy it onto the character so every client sees it.
+	local flow = remotes:WaitForChild("FlowState") :: RemoteEvent
+	flow.OnServerEvent:Connect(function(p, pose, side, seq)
+		local char = p.Character
+		if not char or typeof(pose) ~= "string" or not Config.Poses[pose] then return end
+		if typeof(side) ~= "number" or typeof(seq) ~= "number" then return end
+		char:SetAttribute("Flow", pose)
+		char:SetAttribute("FlowSide", if side < 0 then -1 else 1)
+		char:SetAttribute("FlowSeq", math.floor(seq) % 1000)
+	end)
+
 	Players.PlayerAdded:Connect(onPlayerAdded)
 	for _, p in Players:GetPlayers() do
 		task.spawn(onPlayerAdded, p) -- Studio fast-start
@@ -790,10 +810,25 @@ local function runRound()
 		local j = math.random(i)
 		players[i], players[j] = players[j], players[i]
 	end
+	local its = {}
 	for i = 1, math.max(1, #players // 5) do
 		makeIt(players[i])
+		table.insert(its, players[i].DisplayName)
 	end
-	announce("THE CHASE BEGINS", Color3.fromRGB(255, 80, 100))
+
+	-- 3-2-1-GO: everyone frozen, then the IT stays frozen ItStun longer as the runners' head start
+	local go = now() + R.Countdown
+	for _, p in players do
+		p:SetAttribute("StunUntil", go + (if p:GetAttribute("IsIt") then R.ItStun else 0))
+	end
+	setPhase("Countdown", R.Countdown, table.concat(its, ", ") .. " is IT!")
+	for i = R.Countdown, 1, -1 do
+		fx:FireAllClients("Countdown", i)
+		announce(tostring(i), Color3.new(1, 1, 1))
+		task.wait(1)
+	end
+	fx:FireAllClients("Countdown", 0)
+	announce("GO! THE CHASE BEGINS", Color3.fromRGB(255, 80, 100))
 
 	ReplicatedStorage:SetAttribute("Frenzy", false)
 	for t = R.Length, 1, -1 do
@@ -876,10 +911,468 @@ local remotes = ReplicatedStorage:WaitForChild("Remotes") :: Folder
 local Controllers = script.Parent:WaitForChild("Controllers")
 
 require(Controllers.MovementController).init(remotes)
+require(Controllers.AnimationController).init()
+require(Controllers.FxController).init(remotes)
 require(Controllers.HudController).init(remotes)
 ]]></ProtectedString></Properties></Item>
 <Item class="Folder" referent="RBX16"><Properties><string name="Name">Controllers</string></Properties>
-<Item class="ModuleScript" referent="RBX17"><Properties><string name="Name">HudController</string><ProtectedString name="Source"><![CDATA[--!strict
+<Item class="ModuleScript" referent="RBX17"><Properties><string name="Name">AnimationController</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Procedural animation layer, run on every client for every R15 character.
+-- Roblox's default animations still play; after the Animator writes Motor6D.Transform each frame,
+-- we blend our poses over it in PreSimulation:
+--   Slide: leaning-back baseball slide   WallRun: tilted sprint with a hand on the wall
+--   Dash: forward lunge, arms swept back  Flip: tucked front flip (wall-jumps, pads, Earth launch)
+--   Glide: arms spread like wings        Stunned: slumped
+-- plus additive layers: forward lean with speed, banking into turns, squash on hard landings.
+-- Poses come from MovementController for you, and from character attributes for everyone else.
+-- Joint axes (R15, C0 unrotated): +X swings a limb forward / leans the body back, +Z leans left.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local Movement = require(script.Parent.MovementController)
+
+local player = Players.LocalPlayer
+local AnimationController = {}
+
+local JOINTS = {
+	Root = "LowerTorso", Waist = "UpperTorso", Neck = "Head",
+	LeftShoulder = "LeftUpperArm", RightShoulder = "RightUpperArm",
+	LeftElbow = "LeftLowerArm", RightElbow = "RightLowerArm",
+	LeftHip = "LeftUpperLeg", RightHip = "RightUpperLeg",
+	LeftKnee = "LeftLowerLeg", RightKnee = "RightLowerLeg",
+}
+
+type Joint = { motor: Motor6D, cf: CFrame, w: number }
+type Rig = {
+	char: Model,
+	owner: Player?,
+	root: BasePart,
+	joints: { [string]: Joint },
+	lastSeq: number,
+	flipT: number,
+	landT: number,
+	landPower: number,
+	lastVelY: number,
+	lastYaw: number,
+	lean: number,
+	bank: number,
+	phase: number,
+	dust: ParticleEmitter,
+	sparks: ParticleEmitter,
+}
+
+local rigs: { [Model]: Rig } = {}
+
+local function rot(x: number, y: number, z: number): CFrame
+	return CFrame.Angles(math.rad(x), math.rad(y), math.rad(z))
+end
+
+local function emitter(parent: Attachment, color: Color3, size: number, speed: number): ParticleEmitter
+	local e = Instance.new("ParticleEmitter")
+	e.Color = ColorSequence.new(color)
+	e.Size = NumberSequence.new(size, size * 2.5)
+	e.Transparency = NumberSequence.new(0.4, 1)
+	e.Lifetime = NumberRange.new(0.3, 0.6)
+	e.Speed = NumberRange.new(speed * 0.5, speed)
+	e.SpreadAngle = Vector2.new(50, 50)
+	e.EmissionDirection = Enum.NormalId.Top
+	e.Rate = 0
+	e.Parent = parent
+	return e
+end
+
+local function buildRig(char: Model): Rig?
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not hum or not root or hum.RigType ~= Enum.HumanoidRigType.R15 then return nil end
+	local joints = {}
+	for name, partName in JOINTS do
+		local part = char:FindFirstChild(partName)
+		local motor = part and part:FindFirstChild(name)
+		if not (motor and motor:IsA("Motor6D")) then return nil end
+		joints[name] = { motor = motor, cf = CFrame.identity, w = 0 }
+	end
+	local feet = Instance.new("Attachment")
+	feet.Name = "FlowFeet"
+	feet.Position = Vector3.new(0, -2.8, 0)
+	feet.Parent = root
+	return {
+		char = char,
+		owner = Players:GetPlayerFromCharacter(char),
+		root = root,
+		joints = joints,
+		lastSeq = -1,
+		flipT = -10,
+		landT = 0,
+		landPower = 0,
+		lastVelY = 0,
+		lastYaw = 0,
+		lean = 0,
+		bank = 0,
+		phase = 0,
+		dust = emitter(feet, Color3.fromRGB(190, 190, 210), 0.6, 4),
+		sparks = emitter(feet, Color3.new(1, 1, 1), 0.25, 12),
+	}
+end
+
+-- Target pose: joint name -> CFrame. Joints not listed keep the default animation.
+local function targetPose(pose: string, side: number, phase: number, flipP: number): ({ [string]: CFrame }, number)
+	if pose == "Slide" then
+		return {
+			Root = CFrame.new(0, -2.1, 0) * rot(50, 0, 0),
+			Waist = rot(-25, 0, 0),
+			Neck = rot(-20, 0, 0),
+			RightHip = rot(40, 0, 0), RightKnee = rot(-5, 0, 0), -- lead leg straight
+			LeftHip = rot(15, 0, -10), LeftKnee = rot(-85, 0, 0), -- trail leg tucked
+			RightShoulder = rot(-30, 0, 35), RightElbow = rot(20, 0, 0), -- hand skims the floor
+			LeftShoulder = rot(70, 0, -20), LeftElbow = rot(40, 0, 0),
+		}, 1
+	elseif pose == "Dash" then
+		return {
+			Root = rot(-35, 0, 0),
+			Waist = rot(-10, 0, 0),
+			Neck = rot(25, 0, 0),
+			LeftShoulder = rot(-70, 0, -25), RightShoulder = rot(-70, 0, 25),
+			LeftElbow = rot(10, 0, 0), RightElbow = rot(10, 0, 0),
+			LeftHip = rot(35, 0, 0), LeftKnee = rot(-60, 0, 0),
+			RightHip = rot(-40, 0, 0), RightKnee = rot(-30, 0, 0),
+		}, 1
+	elseif pose == "WallRun" then
+		local s = math.sin(phase)
+		local p = {
+			Root = rot(-15, 0, 25 * side), -- feet on the wall, body tilted away from it
+			Waist = rot(0, 0, -8 * side),
+			Neck = rot(10, 0, -12 * side),
+			LeftHip = rot(15 + 55 * s, 0, 0), LeftKnee = rot(-30 - 60 * math.max(0, -s), 0, 0),
+			RightHip = rot(15 - 55 * s, 0, 0), RightKnee = rot(-30 - 60 * math.max(0, s), 0, 0),
+			LeftElbow = rot(60, 0, 0), RightElbow = rot(60, 0, 0),
+		}
+		if side > 0 then
+			p.RightShoulder = rot(20, 0, 80) -- hand on the wall
+			p.LeftShoulder = rot(-50 * s, 0, -10)
+		else
+			p.LeftShoulder = rot(20, 0, -80)
+			p.RightShoulder = rot(50 * s, 0, 10)
+		end
+		return p, 1
+	elseif pose == "Flip" then
+		local tuck = math.sin(flipP * math.pi)
+		return {
+			Waist = rot(-20 * tuck, 0, 0),
+			Neck = rot(-25 * tuck, 0, 0),
+			LeftHip = rot(95 * tuck, 0, -10), RightHip = rot(95 * tuck, 0, 10),
+			LeftKnee = rot(-125 * tuck, 0, 0), RightKnee = rot(-125 * tuck, 0, 0),
+			LeftShoulder = rot(60 * tuck, 0, -20), RightShoulder = rot(60 * tuck, 0, 20),
+			LeftElbow = rot(80 * tuck, 0, 0), RightElbow = rot(80 * tuck, 0, 0),
+		}, 1
+	elseif pose == "Glide" then
+		local flap = math.sin(phase * 0.5) * 6
+		return {
+			Root = rot(-25, 0, 0),
+			Neck = rot(20, 0, 0),
+			LeftShoulder = rot(0, 0, -85 - flap), RightShoulder = rot(0, 0, 85 + flap),
+			LeftElbow = rot(5, 0, 0), RightElbow = rot(5, 0, 0),
+			LeftHip = rot(-15, 0, -12), RightHip = rot(-15, 0, 12),
+			LeftKnee = rot(-20, 0, 0), RightKnee = rot(-20, 0, 0),
+		}, 1
+	elseif pose == "Stunned" then
+		return {
+			Waist = rot(-20, 0, 0),
+			Neck = rot(-30, 0, 0),
+			LeftShoulder = rot(5, 0, -8), RightShoulder = rot(5, 0, 8),
+		}, 0.8
+	end
+	return {}, 0
+end
+
+local function update(rig: Rig, dt: number)
+	local char, root = rig.char, rig.root
+	local isLocal = rig.owner == player
+	local pose: string, side: number, seq: number
+	if isLocal then
+		pose, side, seq = Movement.Pose, Movement.WallSide, Movement.PoseSeq
+	else
+		pose = (char:GetAttribute("Flow") :: string?) or "Run"
+		side = (char:GetAttribute("FlowSide") :: number?) or 1
+		seq = (char:GetAttribute("FlowSeq") :: number?) or 0
+	end
+	local now = os.clock()
+	if pose == "Flip" and seq ~= rig.lastSeq then rig.flipT = now end
+	rig.lastSeq = seq
+	local flipP = math.clamp((now - rig.flipT) / Config.Movement.FlipTime, 0, 1)
+	if pose == "Flip" and flipP >= 1 then pose = "Run" end
+
+	local owner = rig.owner
+	if owner and ((owner:GetAttribute("StunUntil") :: number?) or 0) > workspace:GetServerTimeNow() and pose == "Run" then
+		pose = "Stunned"
+	end
+
+	local vel = root.AssemblyLinearVelocity
+	local flatSpeed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+	rig.phase += dt * math.clamp(flatSpeed / 2.2, 6, 22)
+
+	-- hard landing: falling fast last frame, stopped now
+	if rig.lastVelY < Config.Movement.HardLanding and vel.Y > -5 then
+		rig.landT = 0.28
+		rig.landPower = math.clamp(-rig.lastVelY / 120, 0.4, 1)
+	end
+	rig.lastVelY = vel.Y
+	rig.landT = math.max(0, rig.landT - dt)
+	local squash = (rig.landT / 0.28) * rig.landPower
+
+	-- lean with speed, bank into turns
+	local look = root.CFrame.LookVector
+	local yaw = math.atan2(-look.X, -look.Z)
+	local dyaw = (yaw - rig.lastYaw + math.pi) % (2 * math.pi) - math.pi
+	rig.lastYaw = yaw
+	local running = pose == "Run"
+	local leanTarget = if running then -math.clamp((flatSpeed - 16) / 60, 0, 1) * 18 else 0
+	local bankTarget = if running and flatSpeed > 12 then math.clamp(dyaw / math.max(dt, 1 / 240) * 6, -22, 22) else 0
+	local k = math.min(1, dt * 10)
+	rig.lean += (leanTarget - rig.lean) * k
+	rig.bank += (bankTarget - rig.bank) * math.min(1, dt * 6)
+
+	local targets, weight = targetPose(pose, side, rig.phase, flipP)
+	local blend = math.min(1, dt * 14)
+	for name, j in rig.joints do
+		local target = targets[name]
+		j.w += ((if target then weight else 0) - j.w) * blend
+		if target then j.cf = j.cf:Lerp(target, blend) end
+		local m = j.motor
+		local t = if j.w > 0.001 then m.Transform:Lerp(j.cf, j.w) else m.Transform
+		if name == "Root" then
+			t *= CFrame.new(0, -0.8 * squash, 0) * rot(rig.lean - 12 * squash, 0, rig.bank)
+			if pose == "Flip" then
+				local eased = 1 - (1 - flipP) ^ 2
+				t *= CFrame.new(0, 1, 0) * rot(-360 * eased, 0, 0) * CFrame.new(0, -1, 0) -- spin around the belly
+			end
+		elseif squash > 0 and (name == "LeftKnee" or name == "RightKnee") then
+			t *= rot(-50 * squash, 0, 0)
+		elseif squash > 0 and (name == "LeftHip" or name == "RightHip") then
+			t *= rot(30 * squash, 0, 0)
+		end
+		m.Transform = t
+	end
+
+	-- feet particles: dust when sprinting, element sparks when sliding or wall-running
+	local color = Color3.new(1, 1, 1)
+	local el = owner and Config.Elements[owner:GetAttribute("Element") :: string]
+	if el then color = el.Color end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local onGround = hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+	rig.dust.Rate = if running and onGround and flatSpeed > 26 then flatSpeed * 0.6 else 0
+	rig.sparks.Color = ColorSequence.new(color)
+	rig.sparks.Rate = if pose == "Slide" or pose == "WallRun" then 60 else 0
+end
+
+function AnimationController.init()
+	-- PreSimulation runs after the Animator, so what we write here is what renders
+	RunService.PreSimulation:Connect(function(dt)
+		for _, p in Players:GetPlayers() do
+			local char = p.Character
+			if char and not rigs[char] then
+				local rig = buildRig(char)
+				if rig then rigs[char] = rig end
+			end
+		end
+		for char, rig in rigs do
+			if not char.Parent or not rig.root.Parent then
+				rigs[char] = nil
+			else
+				update(rig, dt)
+			end
+		end
+	end)
+end
+
+return AnimationController
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX18"><Properties><string name="Name">FxController</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Feel layer: sounds for every move, a speed-wind loop, speed lines at the screen edge,
+-- and a FLOW combo that counts chained moves.
+-- Sounds use rbxasset:// files that ship with every Roblox client, so no uploads are needed.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local Movement = require(script.Parent.MovementController)
+
+local player = Players.LocalPlayer
+local FxController = {}
+
+local SFX = {
+	swoosh = "rbxasset://sounds/swoosh.wav",
+	jump = "rbxasset://sounds/action_jump.mp3",
+	land = "rbxasset://sounds/action_jump_land.mp3",
+	ping = "rbxasset://sounds/electronicpingshort.wav",
+	wind = "rbxasset://sounds/action_falling.mp3",
+}
+
+local function play(id: string, volume: number, pitch: number)
+	local s = Instance.new("Sound")
+	s.SoundId = id
+	s.Volume = volume
+	s.PlaybackSpeed = pitch * (0.95 + math.random() * 0.1) -- small variation so repeats don't grate
+	s.Parent = SoundService
+	s.Ended:Once(function() s:Destroy() end)
+	s:Play()
+	task.delay(4, function() if s.Parent then s:Destroy() end end)
+end
+
+local MOVE_NAMES = {
+	WallJump = "WALL JUMP",
+	SlideHop = "SLIDE HOP",
+	Dash = "DASH",
+	Pad = "LAUNCH",
+	WallRun = "WALL RUN",
+	Ability = "ELEMENT",
+}
+
+function FxController.init(remotes: Folder)
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "ElemenTagFx"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = -1 -- under the HUD
+	gui.Parent = player:WaitForChild("PlayerGui")
+
+	-- speed lines around the screen edge
+	local lines: { { frame: Frame, angle: number, radius: number } } = {}
+	for i = 1, 28 do
+		local angle = (i / 28) * math.pi * 2 + math.random() * 0.2
+		local f = Instance.new("Frame")
+		f.AnchorPoint = Vector2.new(0.5, 0.5)
+		f.Size = UDim2.fromOffset(3, math.random(120, 260))
+		f.Rotation = math.deg(angle) + 90
+		f.BorderSizePixel = 0
+		f.BackgroundTransparency = 1
+		f.Parent = gui
+		table.insert(lines, { frame = f, angle = angle, radius = 0.46 + math.random() * 0.08 })
+	end
+
+	-- FLOW combo
+	local combo, comboUntil = 0, 0
+	local comboLabel = Instance.new("TextLabel")
+	comboLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+	comboLabel.Position = UDim2.fromScale(0.5, 0.72)
+	comboLabel.Size = UDim2.fromOffset(400, 50)
+	comboLabel.BackgroundTransparency = 1
+	comboLabel.Font = Enum.Font.GothamBlack
+	comboLabel.TextSize = 34
+	comboLabel.TextColor3 = Color3.new(1, 1, 1)
+	comboLabel.TextTransparency = 1
+	comboLabel.TextStrokeTransparency = 1
+	comboLabel.Parent = gui
+	local moveLabel = comboLabel:Clone()
+	moveLabel.Position = UDim2.fromScale(0.5, 0.76)
+	moveLabel.TextSize = 18
+	moveLabel.Parent = gui
+
+	local function elementColor(): Color3
+		local el = Config.Elements[player:GetAttribute("Element") :: string]
+		return if el then el.Color else Color3.new(1, 1, 1)
+	end
+
+	local function bumpCombo(kind: string)
+		local name = MOVE_NAMES[kind]
+		if not name then return end
+		combo += 1
+		comboUntil = os.clock() + 2.5
+		if combo < 2 then return end
+		comboLabel.Text = "FLOW x" .. combo
+		comboLabel.TextColor3 = Color3.new(1, 1, 1):Lerp(elementColor(), math.clamp(combo / 8, 0, 1))
+		comboLabel.TextTransparency, comboLabel.TextStrokeTransparency = 0, 0.4
+		comboLabel.TextSize = 34 + math.min(combo, 10) * 2
+		comboLabel.Size = UDim2.fromOffset(460, 60)
+		TweenService:Create(comboLabel, TweenInfo.new(0.2, Enum.EasingStyle.Back), { Size = UDim2.fromOffset(400, 50) }):Play()
+		moveLabel.Text = name
+		moveLabel.TextTransparency, moveLabel.TextStrokeTransparency = 0, 0.5
+		TweenService:Create(moveLabel, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0, false, 0.6), {
+			TextTransparency = 1, TextStrokeTransparency = 1,
+		}):Play()
+		if combo % 5 == 0 then play(SFX.ping, 0.5, 1 + combo / 20) end
+	end
+
+	Movement.Event.Event:Connect(function(kind: string, info: any)
+		if kind == "Dash" then
+			play(SFX.swoosh, 0.6, 1.2)
+		elseif kind == "Slide" then
+			play(SFX.swoosh, 0.5, 0.6)
+		elseif kind == "SlideHop" then
+			play(SFX.jump, 0.5, 1.15)
+		elseif kind == "WallJump" then
+			play(SFX.jump, 0.6, 1.3)
+			play(SFX.swoosh, 0.4, 0.9)
+		elseif kind == "WallRun" then
+			play(SFX.swoosh, 0.3, 1.5)
+		elseif kind == "Pad" then
+			play(SFX.swoosh, 0.7, 0.7)
+			play(SFX.ping, 0.3, 0.8)
+		elseif kind == "Ability" then
+			local pitch = ({ Fire = 0.8, Frost = 1.4, Wind = 1.1, Earth = 0.6, Storm = 1.7 } :: { [string]: number })[info] or 1
+			play(SFX.ping, 0.6, pitch)
+			play(SFX.swoosh, 0.5, pitch)
+		elseif kind == "Land" then
+			local fall = info :: number
+			if fall < Config.Movement.HardLanding then play(SFX.land, 0.8, 0.8) end
+		end
+		bumpCombo(kind)
+	end)
+
+	local fx = remotes:WaitForChild("Fx") :: RemoteEvent
+	fx.OnClientEvent:Connect(function(kind: string, a: any)
+		if kind == "Tag" then
+			play(SFX.ping, 0.7, 1.5)
+		elseif kind == "Countdown" then
+			play(SFX.ping, 0.8, if a == 0 then 1.6 else 0.9)
+		end
+	end)
+
+	-- last 10 seconds: a tick every second
+	ReplicatedStorage:GetAttributeChangedSignal("TimeLeft"):Connect(function()
+		local t = (ReplicatedStorage:GetAttribute("TimeLeft") :: number?) or 0
+		if ReplicatedStorage:GetAttribute("Phase") == "Round" and t <= 10 then
+			play(SFX.ping, 0.4, 1.2 + (10 - t) * 0.05)
+		end
+	end)
+
+	local wind = Instance.new("Sound")
+	wind.SoundId = SFX.wind
+	wind.Looped = true
+	wind.Volume = 0
+	wind.Parent = SoundService
+	wind:Play()
+
+	RunService.RenderStepped:Connect(function()
+		local speed = Movement.Speed
+		wind.Volume = math.clamp((speed - 25) / 60, 0, 0.6)
+		wind.PlaybackSpeed = 0.8 + speed / 150
+
+		local intensity = math.clamp((speed - 40) / 40, 0, 1)
+		local color = Color3.new(1, 1, 1):Lerp(elementColor(), 0.4)
+		local aspect = gui.AbsoluteSize.X / math.max(gui.AbsoluteSize.Y, 1)
+		for _, l in lines do
+			local r = l.radius + math.random() * 0.03
+			l.frame.Position = UDim2.fromScale(0.5 + math.cos(l.angle) * r, 0.5 + math.sin(l.angle) * r * aspect * 0.6)
+			l.frame.BackgroundColor3 = color
+			l.frame.BackgroundTransparency = if intensity > 0 then 1 - intensity * (0.25 + math.random() * 0.5) else 1
+		end
+
+		if combo > 0 and os.clock() > comboUntil then
+			combo = 0
+			TweenService:Create(comboLabel, TweenInfo.new(0.4), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		end
+	end)
+end
+
+return FxController
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX19"><Properties><string name="Name">HudController</string><ProtectedString name="Source"><![CDATA[--!strict
 -- HUD built in code: round timer, IT warning, element card with cooldown, speedometer,
 -- tag feed, element picker (between rounds), frost overlay.
 local Players = game:GetService("Players")
@@ -945,6 +1438,16 @@ function HudController.init(remotes: Folder)
 	local message = label(gui, {
 		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 56),
 		Size = UDim2.fromOffset(700, 24), TextSize = 18, Font = Enum.Font.GothamBold, Text = "",
+	})
+
+	-- chase tracker: IT gets an arrow to the nearest runner, runners get a warning when IT is close
+	local tracker = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 84),
+		Size = UDim2.fromOffset(60, 60), TextSize = 44, Text = "▲", TextColor3 = RED, Visible = false,
+	})
+	local trackerText = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 146),
+		Size = UDim2.fromOffset(400, 22), TextSize = 18, Font = Enum.Font.GothamBold, Text = "", TextColor3 = RED,
 	})
 
 	-- center: big announcements
@@ -1081,6 +1584,37 @@ function HudController.init(remotes: Folder)
 		end
 		picker.Visible = not player:GetAttribute("InRound")
 
+		-- chase tracker
+		local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local nearest, nearestDist = nil :: BasePart?, math.huge
+		if myRoot and player:GetAttribute("InRound") then
+			for _, other in Players:GetPlayers() do
+				local wanted = if isIt then not other:GetAttribute("IsIt") else other:GetAttribute("IsIt") == true
+				local r = other.Character and other.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				if other ~= player and other:GetAttribute("InRound") and wanted and r then
+					local d = (r.Position - myRoot.Position).Magnitude
+					if d < nearestDist then nearest, nearestDist = r, d end
+				end
+			end
+		end
+		if nearest and myRoot and isIt then
+			local dir = Vector3.new(nearest.Position.X - myRoot.Position.X, 0, nearest.Position.Z - myRoot.Position.Z)
+			local look = workspace.CurrentCamera.CFrame.LookVector
+			look = Vector3.new(look.X, 0, look.Z)
+			local angle = math.atan2(look:Cross(dir).Y, look:Dot(dir))
+			tracker.Visible = true
+			tracker.Rotation = -math.deg(angle)
+			trackerText.Text = string.format("NEAREST RUNNER  %d", math.floor(nearestDist))
+			trackerText.TextTransparency = 0
+		elseif nearest and nearestDist < 45 then
+			tracker.Visible = false
+			trackerText.Text = "⚠ IT IS CLOSE ⚠"
+			trackerText.TextTransparency = pulse * 0.6
+		else
+			tracker.Visible = false
+			trackerText.Text = ""
+		end
+
 		speedNum.Text = tostring(math.floor(Movement.Speed))
 		speedNum.TextColor3 = Color3.new(1, 1, 1):Lerp(if el then el.Color else RED, math.clamp((Movement.Speed - 20) / 50, 0, 1))
 	end)
@@ -1088,7 +1622,7 @@ end
 
 return HudController
 ]]></ProtectedString></Properties></Item>
-<Item class="ModuleScript" referent="RBX18"><Properties><string name="Name">MovementController</string><ProtectedString name="Source"><![CDATA[--!strict
+<Item class="ModuleScript" referent="RBX20"><Properties><string name="Name">MovementController</string><ProtectedString name="Source"><![CDATA[--!strict
 -- Momentum movement: speed builds while running, slide (+downhill gain), slide-hop,
 -- wall-run, wall-jump, air dash, bhop speed carry, jump pads, boost strips, element abilities.
 -- Humanoid.WalkSpeed carries momentum in normal running and in the air; a LinearVelocity
@@ -1112,6 +1646,10 @@ local MovementController = {
 	Speed = M.BaseSpeed,
 	AbilityReady = 0,
 	AbilityCooldown = 1,
+	Pose = "Run", -- what AnimationController draws: Run | Slide | Dash | WallRun | Glide | Flip
+	PoseSeq = 0, -- bumps on every flip so back-to-back flips replay
+	WallSide = 1, -- 1 = wall on the right
+	Event = Instance.new("BindableEvent"), -- fires (kind, info) for sounds and combos
 }
 
 local hum: Humanoid?
@@ -1133,8 +1671,13 @@ local glideUntil = 0
 local groundTime = 0
 local slideHeld = false
 local fovBoost, roll, shake = 0, 0, 0
+local flipUntil = 0
+local lastGroundAt, wasGrounded, airVelY = 0, true, 0
+local jumpBufferUntil = 0
+local sentPose, sentSeq, sentSide = "", -1, 0
 
 local abilityRemote: RemoteEvent
+local flowRemote: RemoteEvent
 local pickRemote: RemoteEvent
 
 local rayParams = RaycastParams.new()
@@ -1164,6 +1707,15 @@ end
 
 local function grounded(): boolean
 	return hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+end
+
+local function emit(kind: string, info: any?)
+	MovementController.Event:Fire(kind, info)
+end
+
+local function flip()
+	flipUntil = os.clock() + M.FlipTime
+	MovementController.PoseSeq += 1
 end
 
 local function setState(s: string)
@@ -1226,7 +1778,9 @@ local function startSlide()
 	slideBoostReady = os.clock() + M.SlideBoostCooldown
 	slideSpeed = math.min(math.max(v.Magnitude, speed) + boost, M.MaxSpeed)
 	setState("Slide")
+	flipUntil = 0
 	puff(r.Position - Vector3.new(0, 2.5, 0), elementColor(), 6)
+	emit("Slide")
 end
 
 local function endSlide()
@@ -1238,7 +1792,9 @@ local function dash(dir: Vector3, spd: number, time: number)
 	if state == "Slide" then endSlide() end
 	dashDir, dashSpeed, stateTimer = dir, spd, time
 	setState("Dash")
+	flipUntil = 0
 	fovBoost = 14
+	emit("Dash")
 	puff((root :: BasePart).Position, elementColor(), 8)
 end
 
@@ -1260,6 +1816,17 @@ end
 
 local function onJump()
 	if not (hum and root) or stunned() then return end
+	local t = os.clock()
+	if state == "Run" and not grounded() then
+		if t - lastGroundAt < M.CoyoteTime and root.AssemblyLinearVelocity.Y < 5 then
+			-- coyote time: ran off a ledge a moment ago, still allowed to jump
+			root.AssemblyLinearVelocity = flat(root.AssemblyLinearVelocity) + Vector3.new(0, M.JumpPower, 0)
+			lastGroundAt = 0
+		else
+			jumpBufferUntil = t + M.JumpBuffer
+		end
+		return
+	end
 	if state == "WallRun" then
 		local out = wallNormal * M.WallJumpOut + wallDir * speed
 		toRun()
@@ -1269,10 +1836,13 @@ local function onJump()
 		speed = math.min(flat(out).Magnitude, M.MaxSpeed)
 		airDashes = 1
 		puff(root.Position - wallNormal * 1.5, elementColor(), 7)
+		flip()
+		emit("WallJump")
 	elseif state == "Slide" then
 		endSlide() -- slide-hop: keep the slide speed and launch
 		speed = math.min(speed + 4, M.MaxSpeed)
 		root.AssemblyLinearVelocity = slideDir * speed + Vector3.new(0, M.JumpPower + 4, 0)
+		emit("SlideHop")
 	end
 end
 
@@ -1298,6 +1868,7 @@ local function useAbility()
 	elseif name == "Earth" then
 		if state == "Slide" then endSlide() elseif state ~= "Run" then toRun() end
 		root.AssemblyLinearVelocity = flat(vel) + Vector3.new(0, A.EarthLaunch, 0)
+		flip()
 	elseif name == "Storm" then
 		local from = root.Position
 		local hit = workspace:Raycast(from, look * A.StormRange, rayParams)
@@ -1309,6 +1880,7 @@ local function useAbility()
 	fovBoost = 18
 	shake = 0.15
 	abilityRemote:FireServer(payload)
+	emit("Ability", name)
 end
 
 local function findWall(): RaycastResult?
@@ -1333,6 +1905,8 @@ local function checkFloor(): RaycastResult?
 		airDashes = 1
 		fovBoost = 16
 		puff(hit.Position, hit.Instance.Color, 12)
+		flip()
+		emit("Pad")
 	end
 	local boost = hit.Instance:GetAttribute("Boost") :: number?
 	if boost then
@@ -1348,6 +1922,7 @@ local function step(dt: number)
 	if not (h and r and r.Parent and h.Health > 0) then return end
 	local t = os.clock()
 	local mult = if stunned() then 0 elseif slowed() then M.SlowMult else 1
+	if player:GetAttribute("IsIt") then mult *= M.ItSpeedMult end
 	local onGround = grounded()
 	local vel = r.AssemblyLinearVelocity
 	local fv = flat(vel)
@@ -1356,9 +1931,20 @@ local function step(dt: number)
 	if onGround then
 		airDashes = 1
 		groundTime += dt
+		lastGroundAt = t
+		if not wasGrounded then
+			emit("Land", airVelY) -- airVelY: how fast we were falling
+			if airVelY < M.HardLanding then shake = 0.2 end
+		end
+		if t < jumpBufferUntil and state == "Run" and mult > 0 then
+			jumpBufferUntil = 0
+			h.Jump = true
+		end
 	else
 		groundTime = 0
+		airVelY = vel.Y
 	end
+	wasGrounded = onGround
 	local floorHit = checkFloor()
 	h.JumpPower = if mult == 0 then 0 else M.JumpPower
 
@@ -1394,6 +1980,8 @@ local function step(dt: number)
 				lockUntil = 0
 				speed = math.max(speed, 28)
 				setState("WallRun")
+				flipUntil = 0
+				emit("WallRun")
 			end
 		end
 		h.WalkSpeed = speed * mult
@@ -1429,6 +2017,22 @@ local function step(dt: number)
 	end
 
 	MovementController.Speed = fv.Magnitude
+
+	-- pose for AnimationController, sent to the server only when it changes
+	local pose = state
+	if state == "Run" then
+		if t < flipUntil then
+			pose = "Flip"
+		elseif glide.Enabled then
+			pose = "Glide"
+		end
+	end
+	local side = if wallNormal:Dot(r.CFrame.RightVector) < 0 then 1 else -1
+	MovementController.Pose, MovementController.WallSide = pose, side
+	if pose ~= sentPose or MovementController.PoseSeq ~= sentSeq or (pose == "WallRun" and side ~= sentSide) then
+		sentPose, sentSeq, sentSide = pose, MovementController.PoseSeq, side
+		flowRemote:FireServer(pose, side, sentSeq)
+	end
 	trail.Enabled = fv.Magnitude > 30
 	trail.Color = ColorSequence.new(elementColor())
 end
@@ -1495,7 +2099,7 @@ local function setupCharacter(char: Model)
 	trail.Enabled = false
 	trail.Parent = r
 
-	speed, airDashes, glideUntil, lockUntil = M.BaseSpeed, 1, 0, 0
+	speed, airDashes, glideUntil, lockUntil, flipUntil = M.BaseSpeed, 1, 0, 0, 0
 	setState("Run")
 	hum, root = h, r
 end
@@ -1506,6 +2110,7 @@ end
 
 function MovementController.init(remotes: Folder)
 	abilityRemote = remotes:WaitForChild("Ability") :: RemoteEvent
+	flowRemote = remotes:WaitForChild("FlowState") :: RemoteEvent
 	pickRemote = remotes:WaitForChild("PickElement") :: RemoteEvent
 
 	player.CharacterAdded:Connect(function(char)

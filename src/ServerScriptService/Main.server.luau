@@ -7,7 +7,7 @@ StarterPlayer.EnableMouseLockOption = false -- Shift is the dash key
 
 local remotes = Instance.new("Folder")
 remotes.Name = "Remotes"
-for _, name in { "Ability", "PickElement", "Fx" } do
+for _, name in { "Ability", "PickElement", "Fx", "FlowState" } do
 	local r = Instance.new("RemoteEvent")
 	r.Name = name
 	r.Parent = remotes

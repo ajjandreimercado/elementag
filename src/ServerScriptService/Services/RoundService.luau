@@ -109,10 +109,25 @@ local function runRound()
 		local j = math.random(i)
 		players[i], players[j] = players[j], players[i]
 	end
+	local its = {}
 	for i = 1, math.max(1, #players // 5) do
 		makeIt(players[i])
+		table.insert(its, players[i].DisplayName)
 	end
-	announce("THE CHASE BEGINS", Color3.fromRGB(255, 80, 100))
+
+	-- 3-2-1-GO: everyone frozen, then the IT stays frozen ItStun longer as the runners' head start
+	local go = now() + R.Countdown
+	for _, p in players do
+		p:SetAttribute("StunUntil", go + (if p:GetAttribute("IsIt") then R.ItStun else 0))
+	end
+	setPhase("Countdown", R.Countdown, table.concat(its, ", ") .. " is IT!")
+	for i = R.Countdown, 1, -1 do
+		fx:FireAllClients("Countdown", i)
+		announce(tostring(i), Color3.new(1, 1, 1))
+		task.wait(1)
+	end
+	fx:FireAllClients("Countdown", 0)
+	announce("GO! THE CHASE BEGINS", Color3.fromRGB(255, 80, 100))
 
 	ReplicatedStorage:SetAttribute("Frenzy", false)
 	for t = R.Length, 1, -1 do

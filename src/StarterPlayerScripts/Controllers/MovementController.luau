@@ -22,6 +22,10 @@ local MovementController = {
 	Speed = M.BaseSpeed,
 	AbilityReady = 0,
 	AbilityCooldown = 1,
+	Pose = "Run", -- what AnimationController draws: Run | Slide | Dash | WallRun | Glide | Flip
+	PoseSeq = 0, -- bumps on every flip so back-to-back flips replay
+	WallSide = 1, -- 1 = wall on the right
+	Event = Instance.new("BindableEvent"), -- fires (kind, info) for sounds and combos
 }
 
 local hum: Humanoid?
@@ -43,8 +47,13 @@ local glideUntil = 0
 local groundTime = 0
 local slideHeld = false
 local fovBoost, roll, shake = 0, 0, 0
+local flipUntil = 0
+local lastGroundAt, wasGrounded, airVelY = 0, true, 0
+local jumpBufferUntil = 0
+local sentPose, sentSeq, sentSide = "", -1, 0
 
 local abilityRemote: RemoteEvent
+local flowRemote: RemoteEvent
 local pickRemote: RemoteEvent
 
 local rayParams = RaycastParams.new()
@@ -74,6 +83,15 @@ end
 
 local function grounded(): boolean
 	return hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+end
+
+local function emit(kind: string, info: any?)
+	MovementController.Event:Fire(kind, info)
+end
+
+local function flip()
+	flipUntil = os.clock() + M.FlipTime
+	MovementController.PoseSeq += 1
 end
 
 local function setState(s: string)
@@ -136,7 +154,9 @@ local function startSlide()
 	slideBoostReady = os.clock() + M.SlideBoostCooldown
 	slideSpeed = math.min(math.max(v.Magnitude, speed) + boost, M.MaxSpeed)
 	setState("Slide")
+	flipUntil = 0
 	puff(r.Position - Vector3.new(0, 2.5, 0), elementColor(), 6)
+	emit("Slide")
 end
 
 local function endSlide()
@@ -148,7 +168,9 @@ local function dash(dir: Vector3, spd: number, time: number)
 	if state == "Slide" then endSlide() end
 	dashDir, dashSpeed, stateTimer = dir, spd, time
 	setState("Dash")
+	flipUntil = 0
 	fovBoost = 14
+	emit("Dash")
 	puff((root :: BasePart).Position, elementColor(), 8)
 end
 
@@ -170,6 +192,17 @@ end
 
 local function onJump()
 	if not (hum and root) or stunned() then return end
+	local t = os.clock()
+	if state == "Run" and not grounded() then
+		if t - lastGroundAt < M.CoyoteTime and root.AssemblyLinearVelocity.Y < 5 then
+			-- coyote time: ran off a ledge a moment ago, still allowed to jump
+			root.AssemblyLinearVelocity = flat(root.AssemblyLinearVelocity) + Vector3.new(0, M.JumpPower, 0)
+			lastGroundAt = 0
+		else
+			jumpBufferUntil = t + M.JumpBuffer
+		end
+		return
+	end
 	if state == "WallRun" then
 		local out = wallNormal * M.WallJumpOut + wallDir * speed
 		toRun()
@@ -179,10 +212,13 @@ local function onJump()
 		speed = math.min(flat(out).Magnitude, M.MaxSpeed)
 		airDashes = 1
 		puff(root.Position - wallNormal * 1.5, elementColor(), 7)
+		flip()
+		emit("WallJump")
 	elseif state == "Slide" then
 		endSlide() -- slide-hop: keep the slide speed and launch
 		speed = math.min(speed + 4, M.MaxSpeed)
 		root.AssemblyLinearVelocity = slideDir * speed + Vector3.new(0, M.JumpPower + 4, 0)
+		emit("SlideHop")
 	end
 end
 
@@ -208,6 +244,7 @@ local function useAbility()
 	elseif name == "Earth" then
 		if state == "Slide" then endSlide() elseif state ~= "Run" then toRun() end
 		root.AssemblyLinearVelocity = flat(vel) + Vector3.new(0, A.EarthLaunch, 0)
+		flip()
 	elseif name == "Storm" then
 		local from = root.Position
 		local hit = workspace:Raycast(from, look * A.StormRange, rayParams)
@@ -219,6 +256,7 @@ local function useAbility()
 	fovBoost = 18
 	shake = 0.15
 	abilityRemote:FireServer(payload)
+	emit("Ability", name)
 end
 
 local function findWall(): RaycastResult?
@@ -243,6 +281,8 @@ local function checkFloor(): RaycastResult?
 		airDashes = 1
 		fovBoost = 16
 		puff(hit.Position, hit.Instance.Color, 12)
+		flip()
+		emit("Pad")
 	end
 	local boost = hit.Instance:GetAttribute("Boost") :: number?
 	if boost then
@@ -258,6 +298,7 @@ local function step(dt: number)
 	if not (h and r and r.Parent and h.Health > 0) then return end
 	local t = os.clock()
 	local mult = if stunned() then 0 elseif slowed() then M.SlowMult else 1
+	if player:GetAttribute("IsIt") then mult *= M.ItSpeedMult end
 	local onGround = grounded()
 	local vel = r.AssemblyLinearVelocity
 	local fv = flat(vel)
@@ -266,9 +307,20 @@ local function step(dt: number)
 	if onGround then
 		airDashes = 1
 		groundTime += dt
+		lastGroundAt = t
+		if not wasGrounded then
+			emit("Land", airVelY) -- airVelY: how fast we were falling
+			if airVelY < M.HardLanding then shake = 0.2 end
+		end
+		if t < jumpBufferUntil and state == "Run" and mult > 0 then
+			jumpBufferUntil = 0
+			h.Jump = true
+		end
 	else
 		groundTime = 0
+		airVelY = vel.Y
 	end
+	wasGrounded = onGround
 	local floorHit = checkFloor()
 	h.JumpPower = if mult == 0 then 0 else M.JumpPower
 
@@ -304,6 +356,8 @@ local function step(dt: number)
 				lockUntil = 0
 				speed = math.max(speed, 28)
 				setState("WallRun")
+				flipUntil = 0
+				emit("WallRun")
 			end
 		end
 		h.WalkSpeed = speed * mult
@@ -339,6 +393,22 @@ local function step(dt: number)
 	end
 
 	MovementController.Speed = fv.Magnitude
+
+	-- pose for AnimationController, sent to the server only when it changes
+	local pose = state
+	if state == "Run" then
+		if t < flipUntil then
+			pose = "Flip"
+		elseif glide.Enabled then
+			pose = "Glide"
+		end
+	end
+	local side = if wallNormal:Dot(r.CFrame.RightVector) < 0 then 1 else -1
+	MovementController.Pose, MovementController.WallSide = pose, side
+	if pose ~= sentPose or MovementController.PoseSeq ~= sentSeq or (pose == "WallRun" and side ~= sentSide) then
+		sentPose, sentSeq, sentSide = pose, MovementController.PoseSeq, side
+		flowRemote:FireServer(pose, side, sentSeq)
+	end
 	trail.Enabled = fv.Magnitude > 30
 	trail.Color = ColorSequence.new(elementColor())
 end
@@ -405,7 +475,7 @@ local function setupCharacter(char: Model)
 	trail.Enabled = false
 	trail.Parent = r
 
-	speed, airDashes, glideUntil, lockUntil = M.BaseSpeed, 1, 0, 0
+	speed, airDashes, glideUntil, lockUntil, flipUntil = M.BaseSpeed, 1, 0, 0, 0
 	setState("Run")
 	hum, root = h, r
 end
@@ -416,6 +486,7 @@ end
 
 function MovementController.init(remotes: Folder)
 	abilityRemote = remotes:WaitForChild("Ability") :: RemoteEvent
+	flowRemote = remotes:WaitForChild("FlowState") :: RemoteEvent
 	pickRemote = remotes:WaitForChild("PickElement") :: RemoteEvent
 
 	player.CharacterAdded:Connect(function(char)

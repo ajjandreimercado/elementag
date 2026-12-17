@@ -100,6 +100,17 @@ function PlayerService.init(remotes: Folder)
 			p:SetAttribute("Element", name)
 		end
 	end)
+	-- Movement pose for the procedural animations: copy it onto the character so every client sees it.
+	local flow = remotes:WaitForChild("FlowState") :: RemoteEvent
+	flow.OnServerEvent:Connect(function(p, pose, side, seq)
+		local char = p.Character
+		if not char or typeof(pose) ~= "string" or not Config.Poses[pose] then return end
+		if typeof(side) ~= "number" or typeof(seq) ~= "number" then return end
+		char:SetAttribute("Flow", pose)
+		char:SetAttribute("FlowSide", if side < 0 then -1 else 1)
+		char:SetAttribute("FlowSeq", math.floor(seq) % 1000)
+	end)
+
 	Players.PlayerAdded:Connect(onPlayerAdded)
 	for _, p in Players:GetPlayers() do
 		task.spawn(onPlayerAdded, p) -- Studio fast-start

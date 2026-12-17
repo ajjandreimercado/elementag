@@ -66,6 +66,16 @@ function HudController.init(remotes: Folder)
 		Size = UDim2.fromOffset(700, 24), TextSize = 18, Font = Enum.Font.GothamBold, Text = "",
 	})
 
+	-- chase tracker: IT gets an arrow to the nearest runner, runners get a warning when IT is close
+	local tracker = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 84),
+		Size = UDim2.fromOffset(60, 60), TextSize = 44, Text = "▲", TextColor3 = RED, Visible = false,
+	})
+	local trackerText = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 146),
+		Size = UDim2.fromOffset(400, 22), TextSize = 18, Font = Enum.Font.GothamBold, Text = "", TextColor3 = RED,
+	})
+
 	-- center: big announcements
 	local big = label(gui, {
 		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.32),
@@ -199,6 +209,37 @@ function HudController.init(remotes: Folder)
 			b.BackgroundTransparency = if n == name then 0 else 0.4
 		end
 		picker.Visible = not player:GetAttribute("InRound")
+
+		-- chase tracker
+		local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local nearest, nearestDist = nil :: BasePart?, math.huge
+		if myRoot and player:GetAttribute("InRound") then
+			for _, other in Players:GetPlayers() do
+				local wanted = if isIt then not other:GetAttribute("IsIt") else other:GetAttribute("IsIt") == true
+				local r = other.Character and other.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				if other ~= player and other:GetAttribute("InRound") and wanted and r then
+					local d = (r.Position - myRoot.Position).Magnitude
+					if d < nearestDist then nearest, nearestDist = r, d end
+				end
+			end
+		end
+		if nearest and myRoot and isIt then
+			local dir = Vector3.new(nearest.Position.X - myRoot.Position.X, 0, nearest.Position.Z - myRoot.Position.Z)
+			local look = workspace.CurrentCamera.CFrame.LookVector
+			look = Vector3.new(look.X, 0, look.Z)
+			local angle = math.atan2(look:Cross(dir).Y, look:Dot(dir))
+			tracker.Visible = true
+			tracker.Rotation = -math.deg(angle)
+			trackerText.Text = string.format("NEAREST RUNNER  %d", math.floor(nearestDist))
+			trackerText.TextTransparency = 0
+		elseif nearest and nearestDist < 45 then
+			tracker.Visible = false
+			trackerText.Text = "⚠ IT IS CLOSE ⚠"
+			trackerText.TextTransparency = pulse * 0.6
+		else
+			tracker.Visible = false
+			trackerText.Text = ""
+		end
 
 		speedNum.Text = tostring(math.floor(Movement.Speed))
 		speedNum.TextColor3 = Color3.new(1, 1, 1):Lerp(if el then el.Color else RED, math.clamp((Movement.Speed - 20) / 50, 0, 1))

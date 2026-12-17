@@ -4,12 +4,13 @@ local Config = {}
 
 Config.Round = {
 	Intermission = 15,
-	Length = 150,
+	Countdown = 3, -- everyone frozen for 3-2-1-GO
+	Length = 120,
 	FrenzyAt = 30, -- last N seconds: cooldowns halved
 	Results = 6,
-	TagRange = 5.5,
+	TagRange = 6,
 	TagImmunity = 3, -- no instant tag-backs
-	ItStun = 2, -- new It freezes briefly
+	ItStun = 2, -- new It freezes briefly (also the runners' head start)
 	SurviveScorePerSec = 1,
 	TagScore = 25,
 }
@@ -36,7 +37,15 @@ Config.Movement = {
 	WallJumpUp = 55,
 	WallJumpLock = 0.2, -- seconds the wall-jump push can't be steered away
 	SlowMult = 0.45,
+	ItSpeedMult = 1.08, -- slight edge so chases end instead of stalling
+	CoyoteTime = 0.12, -- can still jump this long after running off a ledge
+	JumpBuffer = 0.15, -- a jump pressed this early before landing still fires
+	FlipTime = 0.55,
+	HardLanding = -55, -- fall speed that counts as a hard landing
 }
+
+-- Animation poses the client can report; the server only accepts these.
+Config.Poses = { Run = true, Slide = true, Dash = true, WallRun = true, Glide = true, Flip = true }
 
 export type Element = {
 	Color: Color3,
