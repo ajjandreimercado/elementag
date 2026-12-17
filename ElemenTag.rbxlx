@@ -1,0 +1,1561 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+<Item class="Workspace" referent="RBX1"><Properties><string name="Name">Workspace</string></Properties>
+</Item>
+<Item class="ReplicatedStorage" referent="RBX2"><Properties><string name="Name">ReplicatedStorage</string></Properties>
+<Item class="Folder" referent="RBX3"><Properties><string name="Name">Shared</string></Properties>
+<Item class="ModuleScript" referent="RBX4"><Properties><string name="Name">Config</string><ProtectedString name="Source"><![CDATA[--!strict
+-- All tunable numbers for ElemenTag, shared by server and client.
+local Config = {}
+
+Config.Round = {
+	Intermission = 15,
+	Length = 150,
+	FrenzyAt = 30, -- last N seconds: cooldowns halved
+	Results = 6,
+	TagRange = 5.5,
+	TagImmunity = 3, -- no instant tag-backs
+	ItStun = 2, -- new It freezes briefly
+	SurviveScorePerSec = 1,
+	TagScore = 25,
+}
+
+Config.Movement = {
+	BaseSpeed = 18,
+	RunMax = 32, -- running builds up to this
+	RunAccel = 7,
+	GroundDecay = 14, -- extra speed bleeds off this fast once grounded
+	BhopWindow = 0.18, -- land and jump within this and you keep air speed
+	MaxSpeed = 95,
+	JumpPower = 55,
+	SlideBoost = 12,
+	SlideBoostCooldown = 1.2,
+	SlideFriction = 9,
+	SlopePull = 95, -- downhill slides gain speed
+	SlideMin = 12,
+	DashSpeed = 70,
+	DashTime = 0.16,
+	DashCooldown = 0.7,
+	WallRunTime = 1.7,
+	WallReach = 3.4,
+	WallJumpOut = 34,
+	WallJumpUp = 55,
+	WallJumpLock = 0.2, -- seconds the wall-jump push can't be steered away
+	SlowMult = 0.45,
+}
+
+export type Element = {
+	Color: Color3,
+	Icon: string,
+	Ability: string,
+	Cooldown: number,
+	Desc: string,
+}
+
+Config.ElementOrder = { "Fire", "Frost", "Wind", "Earth", "Storm" }
+
+Config.Elements = {
+	Fire = { Color = Color3.fromRGB(255, 96, 32), Icon = "🔥", Ability = "Inferno Rush", Cooldown = 6,
+		Desc = "Rocket forward, leaving flames that slow anyone who touches them." },
+	Frost = { Color = Color3.fromRGB(110, 220, 255), Icon = "❄", Ability = "Glacial Nova", Cooldown = 9,
+		Desc = "Shatter the air: everyone near you is slowed." },
+	Wind = { Color = Color3.fromRGB(150, 255, 170), Icon = "🌪", Ability = "Cyclone Leap", Cooldown = 7,
+		Desc = "Launch skyward and glide on the updraft." },
+	Earth = { Color = Color3.fromRGB(205, 145, 85), Icon = "🪨", Ability = "Tectonic Pillar", Cooldown = 8,
+		Desc = "Erupt a stone pillar under you. It stays: wall-run on it or hide behind it." },
+	Storm = { Color = Color3.fromRGB(190, 120, 255), Icon = "⚡", Ability = "Thunder Blink", Cooldown = 6,
+		Desc = "Teleport forward in a crack of lightning, jolting anyone where you land." },
+} :: { [string]: Element }
+
+Config.ItCooldownMult = 0.5 -- the chaser is overcharged
+Config.FrenzyCooldownMult = 0.5
+
+Config.Abilities = {
+	FireTrailTime = 0.9,
+	FireTrailLife = 4,
+	FireSlow = 1.2,
+	FrostRadius = 24,
+	FrostSlow = 2.2,
+	WindLaunch = 95,
+	WindGlideTime = 3,
+	WindGlideLift = 0.8, -- fraction of gravity cancelled while falling
+	EarthLaunch = 120,
+	EarthPillarHeight = 26,
+	EarthPillarLife = 9,
+	StormRange = 42,
+	StormJoltRadius = 10,
+	StormJolt = 0.8,
+}
+
+function Config.cooldown(name: string, isIt: boolean?, frenzy: boolean?): number
+	local cd = Config.Elements[name].Cooldown
+	if isIt then cd *= Config.ItCooldownMult end
+	if frenzy then cd *= Config.FrenzyCooldownMult end
+	return cd
+end
+
+return Config
+]]></ProtectedString></Properties></Item>
+</Item>
+</Item>
+<Item class="ServerScriptService" referent="RBX5"><Properties><string name="Name">ServerScriptService</string></Properties>
+<Item class="Script" referent="RBX6"><Properties><string name="Name">Main</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Server bootstrap: create remotes, then start every service.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterPlayer = game:GetService("StarterPlayer")
+
+StarterPlayer.EnableMouseLockOption = false -- Shift is the dash key
+
+local remotes = Instance.new("Folder")
+remotes.Name = "Remotes"
+for _, name in { "Ability", "PickElement", "Fx" } do
+	local r = Instance.new("RemoteEvent")
+	r.Name = name
+	r.Parent = remotes
+end
+remotes.Parent = ReplicatedStorage -- parent last so clients see every remote at once
+
+local Services = script.Parent:WaitForChild("Services")
+require(Services.ArenaService).init()
+require(Services.PlayerService).init(remotes)
+require(Services.AbilityService).init(remotes)
+local RoundService = require(Services.RoundService)
+RoundService.init(remotes)
+RoundService.start()
+]]></ProtectedString></Properties></Item>
+<Item class="Folder" referent="RBX7"><Properties><string name="Name">Services</string></Properties>
+<Item class="ModuleScript" referent="RBX8"><Properties><string name="Name">AbilityService</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Element abilities. The client moves its own character instantly (feels responsive);
+-- the server checks the cooldown and owns everything that touches other players.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local Effects = require(script.Parent.Effects)
+
+local A = Config.Abilities
+local AbilityService = {}
+
+local lastUse: { [Player]: number } = {}
+
+local function now(): number
+	return workspace:GetServerTimeNow()
+end
+
+local function slow(p: Player, secs: number)
+	p:SetAttribute("SlowUntil", math.max((p:GetAttribute("SlowUntil") :: number?) or 0, now() + secs))
+end
+
+local function groundY(pos: Vector3): number
+	local hit = workspace:Raycast(pos, Vector3.new(0, -60, 0), Effects.characterFilter())
+	return if hit then hit.Position.Y else pos.Y - 3
+end
+
+local function othersNear(caster: Player, pos: Vector3, radius: number): { Player }
+	local list = {}
+	for _, p in Players:GetPlayers() do
+		local root = Effects.root(p)
+		if p ~= caster and root and (root.Position - pos).Magnitude < radius then
+			table.insert(list, p)
+		end
+	end
+	return list
+end
+
+local Abilities: { [string]: (Player, BasePart, any) -> () } = {}
+
+function Abilities.Fire(caster, root)
+	local color = Config.Elements.Fire.Color
+	local segs: { BasePart } = {}
+	local start = os.clock()
+	while os.clock() - start < A.FireTrailLife do
+		if os.clock() - start < A.FireTrailTime and root.Parent then
+			local p = root.Position
+			local seg = Effects.ghost(Enum.PartType.Block, Vector3.new(6, 0.4, 6), CFrame.new(p.X, groundY(p) + 0.2, p.Z), color)
+			local fire = Instance.new("Fire")
+			fire.Heat = 8
+			fire.Size = 4
+			fire.Color = color
+			fire.SecondaryColor = Color3.fromRGB(255, 220, 80)
+			fire.Parent = seg
+			TweenService:Create(seg, TweenInfo.new(A.FireTrailLife), { Transparency = 1 }):Play()
+			Debris:AddItem(seg, A.FireTrailLife)
+			table.insert(segs, seg)
+		end
+		for _, p in Players:GetPlayers() do
+			local r = Effects.root(p)
+			if p == caster or not r then continue end
+			for _, seg in segs do
+				if (r.Position - seg.Position).Magnitude < 5 then
+					slow(p, A.FireSlow)
+					break
+				end
+			end
+		end
+		task.wait(0.07)
+	end
+end
+
+function Abilities.Frost(caster, root)
+	local color = Config.Elements.Frost.Color
+	local pos = root.Position
+	Effects.burst(pos, color, A.FrostRadius, 0.45, Enum.Material.Ice)
+	Effects.ring(pos - Vector3.new(0, 2.5, 0), color, A.FrostRadius * 2, 0.5)
+	for _, p in othersNear(caster, pos, A.FrostRadius) do
+		slow(p, A.FrostSlow)
+		local r = Effects.root(p)
+		if r then Effects.burst(r.Position, color, 4, 0.6, Enum.Material.Ice) end
+	end
+	-- ice shards erupt around the caster
+	local gy = groundY(pos)
+	for i = 1, 10 do
+		local a = i / 10 * math.pi * 2
+		local at = pos + Vector3.new(math.cos(a), 0, math.sin(a)) * 9
+		local shard = Effects.ghost(Enum.PartType.Block, Vector3.new(1.5, 0.5, 1.5),
+			CFrame.new(at.X, gy, at.Z) * CFrame.Angles(math.rad(15), a, 0), color, Enum.Material.Ice)
+		TweenService:Create(shard, TweenInfo.new(0.2, Enum.EasingStyle.Back), { Size = Vector3.new(1.5, 7, 1.5) }):Play()
+		TweenService:Create(shard, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 0, false, 0.6), { Transparency = 1 }):Play()
+		Debris:AddItem(shard, 1.7)
+	end
+end
+
+function Abilities.Wind(_caster, root)
+	local color = Config.Elements.Wind.Color
+	for i = 1, 3 do
+		Effects.ring(root.Position - Vector3.new(0, 2.5, 0), color, 18 + i * 8, 0.5)
+		task.wait(0.1)
+	end
+end
+
+function Abilities.Earth(_caster, root)
+	local color = Config.Elements.Earth.Color
+	local p = root.Position
+	local gy = groundY(p)
+	local h = A.EarthPillarHeight
+	local pillar = Instance.new("Part")
+	pillar.Anchored = true
+	pillar.Size = Vector3.new(11, 1, 11)
+	pillar.CFrame = CFrame.new(p.X, gy - 0.5, p.Z)
+	pillar.Color = color
+	pillar.Material = Enum.Material.Rock
+	pillar.Parent = Effects.Folder -- CanQuery stays on: it's a real wall to run on
+	TweenService:Create(pillar, TweenInfo.new(0.3, Enum.EasingStyle.Back), {
+		Size = Vector3.new(11, h, 11),
+		CFrame = CFrame.new(p.X, gy + h / 2, p.Z),
+	}):Play()
+	Effects.burst(Vector3.new(p.X, gy, p.Z), color, 12, 0.4)
+	Effects.ring(Vector3.new(p.X, gy + 0.3, p.Z), color, 30, 0.5)
+	task.delay(A.EarthPillarLife, function()
+		TweenService:Create(pillar, TweenInfo.new(0.6), {
+			Size = Vector3.new(11, 1, 11),
+			CFrame = CFrame.new(p.X, gy - 0.5, p.Z),
+		}):Play()
+		Debris:AddItem(pillar, 0.7)
+	end)
+end
+
+function Abilities.Storm(caster, root, payload)
+	-- never trust the client: check types and that the blink is in range of where they are
+	if typeof(payload) ~= "table" then return end
+	local from, to = payload.from, payload.to
+	if typeof(from) ~= "Vector3" or typeof(to) ~= "Vector3" then return end
+	if (to - from).Magnitude > A.StormRange + 5 or (root.Position - from).Magnitude > 25 then return end
+	local color = Config.Elements.Storm.Color
+	Effects.bolt(from, to, color)
+	Effects.bolt(from, to, Color3.new(1, 1, 1))
+	Effects.burst(from, color, 6, 0.3)
+	Effects.burst(to, color, A.StormJoltRadius, 0.35)
+	for _, p in othersNear(caster, to, A.StormJoltRadius) do
+		slow(p, A.StormJolt)
+	end
+end
+
+function AbilityService.init(remotes: Folder)
+	local remote = remotes:WaitForChild("Ability") :: RemoteEvent
+	remote.OnServerEvent:Connect(function(p, payload)
+		local name = p:GetAttribute("Element") :: string?
+		if not name or not Abilities[name] then return end
+		if ((p:GetAttribute("StunUntil") :: number?) or 0) > now() then return end
+		local cd = Config.cooldown(name, p:GetAttribute("IsIt") == true, ReplicatedStorage:GetAttribute("Frenzy") == true)
+		local t = os.clock()
+		if t - (lastUse[p] or -math.huge) < cd - 0.3 then return end -- 0.3s slack for latency
+		local root = Effects.root(p)
+		if not root then return end
+		lastUse[p] = t
+		task.spawn(Abilities[name], p, root, payload)
+	end)
+	Players.PlayerRemoving:Connect(function(p)
+		lastUse[p] = nil
+	end)
+end
+
+return AbilityService
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX9"><Properties><string name="Name">ArenaService</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Builds the neon arena in code: ramps to slide down, wall-run lanes, wall-jump gauntlets,
+-- jump pads, boost strips and floating platforms. Also sets the night-neon lighting.
+local Lighting = game:GetService("Lighting")
+
+local ArenaService = {}
+
+local FLOOR = Color3.fromRGB(32, 34, 48)
+local STONE = Color3.fromRGB(52, 56, 76)
+local GLOW = Color3.fromRGB(90, 200, 255)
+local GLOW2 = Color3.fromRGB(255, 80, 200)
+local PAD = Color3.fromRGB(80, 255, 140)
+local BOOST = Color3.fromRGB(255, 220, 60)
+local DIRS = { Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis }
+
+local arena: Folder
+
+local function make(class: string, size: Vector3, cf: CFrame, color: Color3, material: Enum.Material?): BasePart
+	local p = Instance.new(class) :: BasePart
+	p.Anchored = true
+	p.Size = size
+	p.CFrame = cf
+	p.Color = color
+	p.Material = material or Enum.Material.Slate
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Parent = arena
+	return p
+end
+
+local function neon(size: Vector3, cf: CFrame, color: Color3): BasePart
+	local p = make("Part", size, cf, color, Enum.Material.Neon)
+	p.CanCollide = false
+	return p
+end
+
+local function jumpPad(pos: Vector3, power: number)
+	local p = Instance.new("Part")
+	p.Shape = Enum.PartType.Cylinder -- set before Size so the size sticks
+	p.Anchored = true
+	p.Size = Vector3.new(1, 10, 10)
+	p.CFrame = CFrame.new(pos.X, pos.Y + 0.5, pos.Z) * CFrame.Angles(0, 0, math.rad(90))
+	p.Color = PAD
+	p.Material = Enum.Material.Neon
+	p:SetAttribute("JumpPad", power)
+	p.Parent = arena
+end
+
+local function buildLighting()
+	Lighting.ClockTime = 0.3
+	Lighting.Brightness = 2
+	Lighting.Ambient = Color3.fromRGB(70, 60, 110)
+	Lighting.OutdoorAmbient = Color3.fromRGB(90, 80, 140)
+	local atmo = Instance.new("Atmosphere")
+	atmo.Density = 0.32
+	atmo.Color = Color3.fromRGB(120, 100, 200)
+	atmo.Decay = Color3.fromRGB(60, 30, 110)
+	atmo.Glare = 0.4
+	atmo.Haze = 1.5
+	atmo.Parent = Lighting
+	local bloom = Instance.new("BloomEffect")
+	bloom.Intensity = 1
+	bloom.Size = 24
+	bloom.Threshold = 0.9
+	bloom.Parent = Lighting
+	local cc = Instance.new("ColorCorrectionEffect")
+	cc.Saturation = 0.15
+	cc.Contrast = 0.1
+	cc.Parent = Lighting
+end
+
+function ArenaService.init()
+	-- clear the default template so our arena is the only world
+	for _, child in workspace:GetChildren() do
+		if child.Name == "Baseplate" or child:IsA("SpawnLocation") then child:Destroy() end
+	end
+	arena = Instance.new("Folder")
+	arena.Name = "Arena"
+	arena.Parent = workspace
+
+	buildLighting()
+
+	-- floor + grid
+	make("Part", Vector3.new(424, 4, 424), CFrame.new(0, -2, 0), FLOOR)
+	local gridColor = GLOW:Lerp(FLOOR, 0.6)
+	for i = -200, 200, 40 do
+		neon(Vector3.new(0.4, 0.05, 420), CFrame.new(i, 0.03, 0), gridColor)
+		neon(Vector3.new(420, 0.05, 0.4), CFrame.new(0, 0.03, i), gridColor)
+	end
+
+	-- perimeter walls: tall and wall-runnable
+	for _, d in DIRS do
+		local cf = CFrame.lookAt(d * 212 + Vector3.new(0, 30, 0), Vector3.new(0, 30, 0))
+		make("Part", Vector3.new(424, 60, 4), cf, STONE, Enum.Material.Concrete)
+		for _, y in { -22, 0, 22 } do
+			neon(Vector3.new(424, 0.6, 0.4), cf * CFrame.new(0, y, -2.1), GLOW2)
+		end
+	end
+
+	-- the Core: central plateau, spire and four slide ramps with boost strips at the foot
+	make("Part", Vector3.new(60, 20, 60), CFrame.new(0, 10, 0), STONE)
+	for _, d in DIRS do
+		neon(Vector3.new(60, 0.6, 60) - Vector3.new(math.abs(d.X), 0, math.abs(d.Z)) * 59, CFrame.new(d * 30 + Vector3.new(0, 20, 0)), GLOW)
+		local rampPos = d * 60 + Vector3.new(0, 10, 0)
+		-- WedgePart's high edge is at local +Z, so looking outward puts the top against the Core
+		make("WedgePart", Vector3.new(24, 20, 60), CFrame.lookAt(rampPos, rampPos + d), STONE)
+		local stripPos = d * 100 + Vector3.new(0, 0.1, 0)
+		local strip = neon(Vector3.new(14, 0.2, 20), CFrame.lookAt(stripPos, stripPos + d), BOOST)
+		strip.CanCollide = true -- floor rays only see collidable parts
+		strip:SetAttribute("Boost", 60)
+	end
+	make("Part", Vector3.new(8, 70, 8), CFrame.new(0, 55, 0), STONE, Enum.Material.Concrete)
+	for y = 30, 85, 11 do
+		neon(Vector3.new(8.4, 0.6, 8.4), CFrame.new(0, y, 0), GLOW2)
+	end
+	local crown = neon(Vector3.new(10, 10, 10), CFrame.new(0, 95, 0), GLOW)
+	crown.Shape = Enum.PartType.Ball
+	crown.Size = Vector3.new(10, 10, 10)
+
+	local spawn = Instance.new("SpawnLocation")
+	spawn.Anchored = true
+	spawn.Size = Vector3.new(14, 1, 14)
+	spawn.CFrame = CFrame.new(0, 20.5, 18)
+	spawn.Color = GLOW
+	spawn.Material = Enum.Material.Neon
+	spawn.Duration = 0
+	spawn.Parent = arena
+
+	-- diagonal wall-run lanes
+	for k = 0, 3 do
+		local a = math.rad(45 + 90 * k)
+		local c = Vector3.new(math.cos(a), 0, math.sin(a)) * 125
+		local base = CFrame.lookAt(c, Vector3.zero)
+		for _, side in { -1, 1 } do
+			local w = base * CFrame.new(side * 9, 16, 0)
+			make("Part", Vector3.new(2, 32, 80), w, STONE, Enum.Material.Concrete)
+			neon(Vector3.new(2.2, 0.6, 80), w * CFrame.new(0, 16, 0), GLOW)
+			neon(Vector3.new(2.2, 0.4, 80), w, GLOW:Lerp(FLOOR, 0.3))
+		end
+	end
+
+	-- wall-jump gauntlets along ±X: staggered walls to ping-pong up
+	for _, sx in { 1, -1 } do
+		for i = 0, 4 do
+			local x = sx * (118 + i * 18)
+			local z = if i % 2 == 0 then 8 else -8
+			make("Part", Vector3.new(16, 40, 2), CFrame.new(x, 20, z), STONE, Enum.Material.Concrete)
+			neon(Vector3.new(16, 0.6, 2.2), CFrame.new(x, 40, z), GLOW2)
+		end
+	end
+
+	-- sky trails along ±Z: rising stepping stones ending in a jump pad
+	for _, d in { Vector3.zAxis, -Vector3.zAxis } do
+		for i = 0, 6 do
+			local pos = d * (110 + i * 14) + Vector3.new(if i % 2 == 0 then 10 else -10, 8 + i * 6, 0)
+			make("Part", Vector3.new(12, 2, 12), CFrame.new(pos), STONE)
+			neon(Vector3.new(12.2, 0.3, 12.2), CFrame.new(pos + Vector3.new(0, 1, 0)), GLOW)
+			if i == 6 then jumpPad(pos + Vector3.new(0, 1, 0), 120) end
+		end
+	end
+
+	-- ground jump pads
+	for k = 0, 5 do
+		local a = math.rad(30 + 60 * k)
+		jumpPad(Vector3.new(math.cos(a), 0, math.sin(a)) * 95, 150)
+	end
+
+	-- scattered floating platforms
+	local rng = Random.new(42)
+	for _ = 1, 16 do
+		local a = rng:NextNumber(0, math.pi * 2)
+		local r = rng:NextNumber(60, 185)
+		local pos = Vector3.new(math.cos(a) * r, rng:NextNumber(12, 45), math.sin(a) * r)
+		make("Part", Vector3.new(rng:NextInteger(8, 16), 2, rng:NextInteger(8, 16)), CFrame.new(pos) * CFrame.Angles(0, a, 0), STONE)
+	end
+end
+
+-- A random open spot on the ground, for round starts.
+function ArenaService.randomSpot(filter: RaycastParams): Vector3
+	for _ = 1, 25 do
+		local a = math.random() * math.pi * 2
+		local r = 60 + math.random() * 130
+		local hit = workspace:Raycast(Vector3.new(math.cos(a) * r, 150, math.sin(a) * r), Vector3.new(0, -200, 0), filter)
+		if hit and hit.Position.Y < 1 then
+			return hit.Position + Vector3.new(0, 4, 0)
+		end
+	end
+	return Vector3.new(0, 24, 0)
+end
+
+return ArenaService
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX10"><Properties><string name="Name">Effects</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Small server helpers shared by the services: visual bursts, bolts, character raycast filter.
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+
+local Effects = {}
+
+local folder = Instance.new("Folder")
+folder.Name = "Effects"
+folder.Parent = workspace
+Effects.Folder = folder
+
+-- A neon part that never blocks movement, raycasts or touches.
+function Effects.ghost(shape: Enum.PartType, size: Vector3, cf: CFrame, color: Color3, material: Enum.Material?): Part
+	local p = Instance.new("Part")
+	p.Shape = shape
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.Size = size
+	p.CFrame = cf
+	p.Color = color
+	p.Material = material or Enum.Material.Neon
+	p.Parent = folder
+	return p
+end
+
+function Effects.burst(pos: Vector3, color: Color3, radius: number, time: number?, material: Enum.Material?)
+	local t = time or 0.4
+	local s = Effects.ghost(Enum.PartType.Ball, Vector3.one, CFrame.new(pos), color, material)
+	s.Transparency = 0.2
+	TweenService:Create(s, TweenInfo.new(t, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+		Size = Vector3.one * radius * 2,
+		Transparency = 1,
+	}):Play()
+	Debris:AddItem(s, t + 0.1)
+end
+
+function Effects.ring(pos: Vector3, color: Color3, diameter: number, time: number)
+	local r = Effects.ghost(Enum.PartType.Cylinder, Vector3.new(0.3, 2, 2), CFrame.new(pos) * CFrame.Angles(0, 0, math.rad(90)), color)
+	r.Transparency = 0.2
+	TweenService:Create(r, TweenInfo.new(time, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.3, diameter, diameter),
+		Transparency = 1,
+	}):Play()
+	Debris:AddItem(r, time + 0.1)
+end
+
+-- Zig-zag lightning between two points.
+function Effects.bolt(from: Vector3, to: Vector3, color: Color3)
+	local points = { from }
+	for i = 1, 5 do
+		local p = from:Lerp(to, i / 6)
+		table.insert(points, p + Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 5)
+	end
+	table.insert(points, to)
+	for i = 1, #points - 1 do
+		local a, b = points[i], points[i + 1]
+		local len = (b - a).Magnitude
+		local seg = Effects.ghost(Enum.PartType.Block, Vector3.new(0.5, 0.5, len), CFrame.lookAt(a, b) * CFrame.new(0, 0, -len / 2), color)
+		TweenService:Create(seg, TweenInfo.new(0.35), { Transparency = 1 }):Play()
+		Debris:AddItem(seg, 0.4)
+	end
+end
+
+function Effects.characterFilter(): RaycastParams
+	local list = {}
+	for _, p in Players:GetPlayers() do
+		if p.Character then table.insert(list, p.Character) end
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = list
+	return params
+end
+
+function Effects.root(player: Player): BasePart?
+	local char = player.Character
+	return if char then char:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+end
+
+return Effects
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX11"><Properties><string name="Name">PlayerService</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Leaderstats, element choice, element aura, and the IT highlight.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local Effects = require(script.Parent.Effects)
+
+local PlayerService = {}
+
+local function refreshAura(p: Player)
+	local root = Effects.root(p)
+	local el = Config.Elements[p:GetAttribute("Element") :: string]
+	if not root or not el then return end
+	if not root:FindFirstChild("ElementAura") then
+		local a = Instance.new("ParticleEmitter")
+		a.Name = "ElementAura"
+		a.Rate = 14
+		a.Lifetime = NumberRange.new(0.5, 0.9)
+		a.Speed = NumberRange.new(1, 3)
+		a.SpreadAngle = Vector2.new(180, 180)
+		a.LightEmission = 1
+		a.Size = NumberSequence.new(0.6, 0)
+		a.Transparency = NumberSequence.new(0.2, 1)
+		a.Parent = root
+		local l = Instance.new("PointLight")
+		l.Name = "ElementLight"
+		l.Range = 10
+		l.Brightness = 1.5
+		l.Parent = root
+	end
+	local aura = root:FindFirstChild("ElementAura") :: ParticleEmitter
+	local light = root:FindFirstChild("ElementLight") :: PointLight
+	aura.Color = ColorSequence.new(el.Color)
+	light.Color = el.Color
+end
+
+local function refreshIt(p: Player)
+	local char = p.Character
+	if not char then return end
+	local isIt = p:GetAttribute("IsIt") == true
+	local highlight = char:FindFirstChild("ItHighlight")
+	local billboard = char:FindFirstChild("ItTag")
+	if isIt and not highlight then
+		local h = Instance.new("Highlight")
+		h.Name = "ItHighlight"
+		h.FillColor = Color3.fromRGB(255, 40, 60)
+		h.OutlineColor = Color3.new(1, 1, 1)
+		h.FillTransparency = 0.45
+		h.Parent = char
+		local b = Instance.new("BillboardGui")
+		b.Name = "ItTag"
+		b.Size = UDim2.fromOffset(120, 50)
+		b.StudsOffset = Vector3.new(0, 4, 0)
+		b.AlwaysOnTop = true
+		b.Adornee = char:FindFirstChild("Head") :: BasePart?
+		local t = Instance.new("TextLabel")
+		t.Size = UDim2.fromScale(1, 1)
+		t.BackgroundTransparency = 1
+		t.Text = "IT"
+		t.TextScaled = true
+		t.Font = Enum.Font.GothamBlack
+		t.TextColor3 = Color3.fromRGB(255, 60, 80)
+		t.TextStrokeTransparency = 0
+		t.Parent = b
+		b.Parent = char
+	elseif not isIt then
+		if highlight then highlight:Destroy() end
+		if billboard then billboard:Destroy() end
+	end
+end
+
+local function onPlayerAdded(p: Player)
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	for _, name in { "Score", "Tags" } do
+		local v = Instance.new("IntValue")
+		v.Name = name
+		v.Parent = stats
+	end
+	stats.Parent = p
+
+	p:SetAttribute("Element", Config.ElementOrder[math.random(#Config.ElementOrder)])
+	p:GetAttributeChangedSignal("Element"):Connect(function() refreshAura(p) end)
+	p:GetAttributeChangedSignal("IsIt"):Connect(function() refreshIt(p) end)
+	local function onCharacter(char: Model)
+		char:WaitForChild("HumanoidRootPart")
+		refreshAura(p)
+		refreshIt(p)
+	end
+	p.CharacterAdded:Connect(onCharacter)
+	if p.Character then task.spawn(onCharacter, p.Character) end
+end
+
+function PlayerService.init(remotes: Folder)
+	local pick = remotes:WaitForChild("PickElement") :: RemoteEvent
+	pick.OnServerEvent:Connect(function(p, name)
+		-- validate: a known element, and only outside a round
+		if typeof(name) == "string" and Config.Elements[name] and not p:GetAttribute("InRound") then
+			p:SetAttribute("Element", name)
+		end
+	end)
+	Players.PlayerAdded:Connect(onPlayerAdded)
+	for _, p in Players:GetPlayers() do
+		task.spawn(onPlayerAdded, p) -- Studio fast-start
+	end
+end
+
+return PlayerService
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX12"><Properties><string name="Name">RoundService</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Round loop and tagging. State lives in attributes so clients just read it:
+--   ReplicatedStorage: Phase, TimeLeft, Message, Frenzy
+--   Player: Element, InRound, IsIt, StunUntil, ImmuneUntil, SlowUntil (server time)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local Effects = require(script.Parent.Effects)
+local ArenaService = require(script.Parent.ArenaService)
+
+local R = Config.Round
+local RoundService = {}
+
+local fx: RemoteEvent
+local roundScore: { [Player]: number } = {}
+
+local function now(): number
+	return workspace:GetServerTimeNow()
+end
+
+local function setPhase(phase: string, t: number, msg: string?)
+	ReplicatedStorage:SetAttribute("Phase", phase)
+	ReplicatedStorage:SetAttribute("TimeLeft", t)
+	if msg then ReplicatedStorage:SetAttribute("Message", msg) end
+end
+
+local function announce(text: string, color: Color3)
+	fx:FireAllClients("Announce", text, color)
+end
+
+local function addScore(p: Player, n: number)
+	local stats = p:FindFirstChild("leaderstats")
+	local score = stats and stats:FindFirstChild("Score") :: IntValue?
+	if score then score.Value += n end
+	roundScore[p] = (roundScore[p] or 0) + n
+end
+
+local function inRound(): { Player }
+	local list = {}
+	for _, p in Players:GetPlayers() do
+		if p:GetAttribute("InRound") then table.insert(list, p) end
+	end
+	return list
+end
+
+local function makeIt(p: Player)
+	p:SetAttribute("IsIt", true)
+	p:SetAttribute("StunUntil", now() + R.ItStun)
+end
+
+local function tag(tagger: Player, victim: Player)
+	tagger:SetAttribute("IsIt", false)
+	tagger:SetAttribute("ImmuneUntil", now() + R.TagImmunity)
+	makeIt(victim)
+	addScore(tagger, R.TagScore)
+	local stats = tagger:FindFirstChild("leaderstats")
+	local tags = stats and stats:FindFirstChild("Tags") :: IntValue?
+	if tags then tags.Value += 1 end
+	local color = Config.Elements[tagger:GetAttribute("Element") :: string].Color
+	local root = Effects.root(victim)
+	if root then
+		Effects.burst(root.Position, color, 14, 0.5)
+		Effects.ring(root.Position, color, 40, 0.6)
+	end
+	fx:FireAllClients("Tag", tagger.DisplayName, victim.DisplayName, color)
+end
+
+-- Distance check is more reliable than Touched for fast, client-owned characters.
+local function checkTags()
+	if ReplicatedStorage:GetAttribute("Phase") ~= "Round" then return end
+	local t = now()
+	for _, it in Players:GetPlayers() do
+		if not (it:GetAttribute("IsIt") and it:GetAttribute("InRound")) then continue end
+		if ((it:GetAttribute("StunUntil") :: number?) or 0) > t then continue end
+		local itRoot = Effects.root(it)
+		if not itRoot then continue end
+		for _, v in Players:GetPlayers() do
+			if v == it or not v:GetAttribute("InRound") or v:GetAttribute("IsIt") then continue end
+			if ((v:GetAttribute("ImmuneUntil") :: number?) or 0) > t then continue end
+			local vRoot = Effects.root(v)
+			if vRoot and (vRoot.Position - itRoot.Position).Magnitude < R.TagRange then
+				tag(it, v)
+				break
+			end
+		end
+	end
+end
+
+local function runRound()
+	local players = {}
+	for _, p in Players:GetPlayers() do
+		if Effects.root(p) then table.insert(players, p) end
+	end
+	if #players < 2 then return end
+
+	table.clear(roundScore)
+	local filter = Effects.characterFilter()
+	for _, p in players do
+		p:SetAttribute("InRound", true)
+		p:SetAttribute("IsIt", false)
+		p:SetAttribute("SlowUntil", 0)
+		local char = p.Character :: Model
+		char:PivotTo(CFrame.new(ArenaService.randomSpot(filter)))
+	end
+	-- one chaser per 5 players
+	for i = #players, 2, -1 do
+		local j = math.random(i)
+		players[i], players[j] = players[j], players[i]
+	end
+	for i = 1, math.max(1, #players // 5) do
+		makeIt(players[i])
+	end
+	announce("THE CHASE BEGINS", Color3.fromRGB(255, 80, 100))
+
+	ReplicatedStorage:SetAttribute("Frenzy", false)
+	for t = R.Length, 1, -1 do
+		setPhase("Round", t, "Don't be IT when the clock hits zero!")
+		if t == R.FrenzyAt then
+			ReplicatedStorage:SetAttribute("Frenzy", true)
+			announce("ELEMENTAL FRENZY! Cooldowns halved", Color3.fromRGB(255, 200, 60))
+		end
+		local active = inRound()
+		if #active < 2 then break end
+		local hasIt = false
+		for _, p in active do
+			if p:GetAttribute("IsIt") then
+				hasIt = true
+			else
+				addScore(p, R.SurviveScorePerSec)
+			end
+		end
+		if not hasIt then makeIt(active[math.random(#active)]) end -- the It left the game
+		task.wait(1)
+	end
+	ReplicatedStorage:SetAttribute("Frenzy", false)
+
+	local caught, best, bestScore = {}, nil :: Player?, -1
+	for _, p in inRound() do
+		if p:GetAttribute("IsIt") then table.insert(caught, p.DisplayName) end
+		if (roundScore[p] or 0) > bestScore then
+			best, bestScore = p, roundScore[p] or 0
+		end
+	end
+	for _, p in Players:GetPlayers() do
+		p:SetAttribute("InRound", false)
+		p:SetAttribute("IsIt", false)
+	end
+	local msg = "Round over!"
+	if #caught > 0 then msg ..= " " .. table.concat(caught, ", ") .. " got caught holding the flame." end
+	if best then msg ..= "  MVP: " .. best.DisplayName end
+	for t = R.Results, 1, -1 do
+		setPhase("Results", t, msg)
+		task.wait(1)
+	end
+end
+
+function RoundService.init(remotes: Folder)
+	fx = remotes:WaitForChild("Fx") :: RemoteEvent
+	setPhase("Waiting", 0, "")
+	RunService.Heartbeat:Connect(checkTags)
+	Players.PlayerRemoving:Connect(function(p)
+		roundScore[p] = nil
+	end)
+end
+
+function RoundService.start()
+	task.spawn(function()
+		while true do
+			while #Players:GetPlayers() < 2 do
+				setPhase("Waiting", 0, "Waiting for 2+ players. Practice your flow!")
+				task.wait(1)
+			end
+			for t = R.Intermission, 1, -1 do
+				setPhase("Intermission", t, "Pick your element: press 1-5")
+				task.wait(1)
+			end
+			runRound()
+		end
+	end)
+end
+
+return RoundService
+]]></ProtectedString></Properties></Item>
+</Item>
+</Item>
+<Item class="StarterPlayer" referent="RBX13"><Properties><string name="Name">StarterPlayer</string></Properties>
+<Item class="StarterPlayerScripts" referent="RBX14"><Properties><string name="Name">StarterPlayerScripts</string></Properties>
+<Item class="LocalScript" referent="RBX15"><Properties><string name="Name">Main</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Client bootstrap: wait for the server's remotes, then start the controllers.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local remotes = ReplicatedStorage:WaitForChild("Remotes") :: Folder
+local Controllers = script.Parent:WaitForChild("Controllers")
+
+require(Controllers.MovementController).init(remotes)
+require(Controllers.HudController).init(remotes)
+]]></ProtectedString></Properties></Item>
+<Item class="Folder" referent="RBX16"><Properties><string name="Name">Controllers</string></Properties>
+<Item class="ModuleScript" referent="RBX17"><Properties><string name="Name">HudController</string><ProtectedString name="Source"><![CDATA[--!strict
+-- HUD built in code: round timer, IT warning, element card with cooldown, speedometer,
+-- tag feed, element picker (between rounds), frost overlay.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local Movement = require(script.Parent.MovementController)
+
+local player = Players.LocalPlayer
+local HudController = {}
+
+local RED = Color3.fromRGB(255, 60, 80)
+local PANEL = Color3.fromRGB(16, 16, 28)
+
+local function new(class: string, parent: Instance, props: { [string]: any }): any
+	local o = Instance.new(class) :: any
+	for k, v in props do o[k] = v end
+	o.Parent = parent
+	return o
+end
+
+local function label(parent: Instance, props: { [string]: any }): TextLabel
+	local l = new("TextLabel", parent, {
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBlack,
+		TextColor3 = Color3.new(1, 1, 1),
+		TextStrokeTransparency = 0.6,
+	})
+	for k, v in props do (l :: any)[k] = v end
+	return l
+end
+
+local function corner(o: Instance, r: number?)
+	new("UICorner", o, { CornerRadius = UDim.new(0, r or 12) })
+end
+
+local function fmt(t: number): string
+	return string.format("%d:%02d", t // 60, t % 60)
+end
+
+function HudController.init(remotes: Folder)
+	local gui = new("ScreenGui", player:WaitForChild("PlayerGui"), {
+		Name = "ElemenTagHUD",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+	})
+
+	-- full-screen tints
+	local frost = new("Frame", gui, {
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(150, 220, 255),
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+	})
+	local itEdge = new("Frame", gui, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
+	local itStroke = new("UIStroke", itEdge, { Color = RED, Thickness = 22, Transparency = 1 })
+
+	-- top: phase + timer + message
+	local timer = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 14),
+		Size = UDim2.fromOffset(460, 42), TextSize = 32, Text = "",
+	})
+	local message = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 56),
+		Size = UDim2.fromOffset(700, 24), TextSize = 18, Font = Enum.Font.GothamBold, Text = "",
+	})
+
+	-- center: big announcements
+	local big = label(gui, {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.32),
+		Size = UDim2.fromOffset(900, 80), TextSize = 60, Text = "", TextTransparency = 1,
+		TextStrokeTransparency = 1,
+	})
+	local function announce(text: string, color: Color3)
+		big.Text = text
+		big.TextColor3 = color
+		big.TextTransparency, big.TextStrokeTransparency = 0, 0.3
+		big.Size = UDim2.fromOffset(1100, 100)
+		TweenService:Create(big, TweenInfo.new(0.25, Enum.EasingStyle.Back), { Size = UDim2.fromOffset(900, 80) }):Play()
+		TweenService:Create(big, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0, false, 1.6), {
+			TextTransparency = 1, TextStrokeTransparency = 1,
+		}):Play()
+	end
+
+	-- tag feed
+	local feed = new("Frame", gui, {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 16),
+		Size = UDim2.fromOffset(320, 160), BackgroundTransparency = 1,
+	})
+	new("UIListLayout", feed, { VerticalAlignment = Enum.VerticalAlignment.Top, HorizontalAlignment = Enum.HorizontalAlignment.Right, Padding = UDim.new(0, 4) })
+	local function pushFeed(text: string, color: Color3)
+		local l = label(feed, {
+			Size = UDim2.fromOffset(320, 26), TextSize = 18, Font = Enum.Font.GothamBold,
+			Text = text, TextColor3 = color, TextXAlignment = Enum.TextXAlignment.Right,
+		})
+		TweenService:Create(l, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 0, false, 5), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		task.delay(6.1, function() l:Destroy() end)
+	end
+
+	-- bottom-left: element card
+	local card = new("Frame", gui, {
+		AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 16, 1, -16),
+		Size = UDim2.fromOffset(320, 104), BackgroundColor3 = PANEL, BackgroundTransparency = 0.2,
+	})
+	corner(card)
+	local cardStroke = new("UIStroke", card, { Thickness = 2 })
+	local elName = label(card, { Position = UDim2.fromOffset(14, 8), Size = UDim2.fromOffset(292, 30), TextSize = 26, TextXAlignment = Enum.TextXAlignment.Left })
+	local elAbility = label(card, { Position = UDim2.fromOffset(14, 38), Size = UDim2.fromOffset(292, 20), TextSize = 16, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left })
+	local barBack = new("Frame", card, { Position = UDim2.fromOffset(14, 66), Size = UDim2.fromOffset(292, 12), BackgroundColor3 = Color3.fromRGB(40, 40, 60) })
+	corner(barBack, 6)
+	local bar = new("Frame", barBack, { Size = UDim2.fromScale(1, 1) })
+	corner(bar, 6)
+	local hint = label(card, {
+		Position = UDim2.fromOffset(14, 82), Size = UDim2.fromOffset(292, 16), TextSize = 11,
+		Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Color3.fromRGB(180, 180, 210),
+		Text = "Shift dash · C slide · Space wall-jump · E ability",
+	})
+	hint.TextStrokeTransparency = 1
+
+	-- bottom-right: speedometer
+	local speedNum = label(gui, {
+		AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -20, 1, -40),
+		Size = UDim2.fromOffset(200, 60), TextSize = 56, TextXAlignment = Enum.TextXAlignment.Right, Text = "0",
+	})
+	label(gui, {
+		AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -20, 1, -18),
+		Size = UDim2.fromOffset(200, 22), TextSize = 16, Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Right, Text = "FLOW SPEED",
+	})
+
+	-- element picker, shown between rounds
+	local picker = new("Frame", gui, {
+		AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -24),
+		Size = UDim2.fromOffset(5 * 124, 84), BackgroundTransparency = 1,
+	})
+	new("UIListLayout", picker, { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center })
+	local buttons: { [string]: TextButton } = {}
+	for i, name in Config.ElementOrder do
+		local el = Config.Elements[name]
+		local b = new("TextButton", picker, {
+			Size = UDim2.fromOffset(116, 84), BackgroundColor3 = PANEL, BackgroundTransparency = 0.15,
+			Font = Enum.Font.GothamBlack, TextSize = 16, TextColor3 = el.Color,
+			Text = string.format("%s\n%s\n[%d]", el.Icon, name:upper(), i), AutoButtonColor = true,
+		}) :: TextButton
+		corner(b)
+		new("UIStroke", b, { Color = el.Color, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+		b.Activated:Connect(function() Movement.pick(name) end)
+		buttons[name] = b
+	end
+
+	-- events
+	local fx = remotes:WaitForChild("Fx") :: RemoteEvent
+	fx.OnClientEvent:Connect(function(kind: string, a: any, b: any, c: any)
+		if kind == "Tag" then
+			pushFeed(string.format("%s tagged %s!", a, b), c)
+		elseif kind == "Announce" then
+			announce(a, b)
+		end
+	end)
+	player:GetAttributeChangedSignal("IsIt"):Connect(function()
+		if player:GetAttribute("IsIt") then
+			announce("YOU'RE IT! CHASE!", RED)
+			Movement.shake(0.4)
+		elseif player:GetAttribute("InRound") then
+			announce("TAG PASSED! RUN!", Color3.fromRGB(120, 255, 160))
+		end
+	end)
+
+	RunService.RenderStepped:Connect(function()
+		local phase = ReplicatedStorage:GetAttribute("Phase") :: string? or "Waiting"
+		local left = (ReplicatedStorage:GetAttribute("TimeLeft") :: number?) or 0
+		local frenzy = ReplicatedStorage:GetAttribute("Frenzy") == true
+		timer.Text = if phase == "Waiting" then "ELEMENTAG" else string.format("%s  %s", phase:upper(), fmt(left))
+		timer.TextColor3 = if frenzy then Color3.fromRGB(255, 200, 60) else Color3.new(1, 1, 1)
+		message.Text = (ReplicatedStorage:GetAttribute("Message") :: string?) or ""
+
+		local now = workspace:GetServerTimeNow()
+		local isIt = player:GetAttribute("IsIt") == true
+		local pulse = (math.sin(os.clock() * 6) + 1) / 2
+		itStroke.Transparency = if isIt then 0.35 + pulse * 0.4 else 1
+		frost.BackgroundTransparency = if ((player:GetAttribute("SlowUntil") :: number?) or 0) > now then 0.8 else 1
+		if isIt and ((player:GetAttribute("StunUntil") :: number?) or 0) > now then
+			message.Text = "You're IT! Released in a moment..."
+		end
+
+		local name = player:GetAttribute("Element") :: string?
+		local el = if name then Config.Elements[name] else nil
+		if el and name then
+			elName.Text = el.Icon .. "  " .. name:upper()
+			elName.TextColor3 = el.Color
+			elAbility.Text = el.Ability .. (if isIt then "  · OVERCHARGED" else "")
+			cardStroke.Color = el.Color
+			local remaining = Movement.AbilityReady - os.clock()
+			bar.Size = UDim2.fromScale(math.clamp(1 - remaining / Movement.AbilityCooldown, 0, 1), 1)
+			bar.BackgroundColor3 = if remaining <= 0 then el.Color else el.Color:Lerp(Color3.new(0.2, 0.2, 0.3), 0.6)
+		end
+		for n, b in buttons do
+			b.BackgroundTransparency = if n == name then 0 else 0.4
+		end
+		picker.Visible = not player:GetAttribute("InRound")
+
+		speedNum.Text = tostring(math.floor(Movement.Speed))
+		speedNum.TextColor3 = Color3.new(1, 1, 1):Lerp(if el then el.Color else RED, math.clamp((Movement.Speed - 20) / 50, 0, 1))
+	end)
+end
+
+return HudController
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX18"><Properties><string name="Name">MovementController</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Momentum movement: speed builds while running, slide (+downhill gain), slide-hop,
+-- wall-run, wall-jump, air dash, bhop speed carry, jump pads, boost strips, element abilities.
+-- Humanoid.WalkSpeed carries momentum in normal running and in the air; a LinearVelocity
+-- takes over for slides, dashes and wall-runs.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+local M = Config.Movement
+local A = Config.Abilities
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local MovementController = {
+	State = "Run",
+	Speed = M.BaseSpeed,
+	AbilityReady = 0,
+	AbilityCooldown = 1,
+}
+
+local hum: Humanoid?
+local root: BasePart?
+local mover: LinearVelocity
+local glide: VectorForce
+local trail: Trail
+
+local speed = M.BaseSpeed
+local state = "Run" -- Run | Slide | Dash | WallRun
+local stateTimer = 0
+local slideSpeed, slideDir = 0, Vector3.zAxis
+local dashDir, dashSpeed = Vector3.zAxis, M.DashSpeed
+local wallNormal, wallDir = Vector3.xAxis, Vector3.zAxis
+local lockVel, lockUntil = Vector3.zero, 0
+local airDashes = 1
+local dashReady, slideBoostReady, wallCooldown, padReady = 0, 0, 0, 0
+local glideUntil = 0
+local groundTime = 0
+local slideHeld = false
+local fovBoost, roll, shake = 0, 0, 0
+
+local abilityRemote: RemoteEvent
+local pickRemote: RemoteEvent
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true -- ignore decorative neon strips
+
+local function flat(v: Vector3): Vector3
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+local function serverNow(): number
+	return workspace:GetServerTimeNow()
+end
+
+local function stunned(): boolean
+	return ((player:GetAttribute("StunUntil") :: number?) or 0) > serverNow()
+end
+
+local function slowed(): boolean
+	return ((player:GetAttribute("SlowUntil") :: number?) or 0) > serverNow()
+end
+
+local function elementColor(): Color3
+	local el = Config.Elements[player:GetAttribute("Element") :: string]
+	return if el then el.Color else Color3.new(1, 1, 1)
+end
+
+local function grounded(): boolean
+	return hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+end
+
+local function setState(s: string)
+	state = s
+	MovementController.State = s
+end
+
+-- velocity drivers ---------------------------------------------------------------
+local function driveHorizontal(v: Vector3) -- gravity still acts
+	mover.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	mover.PrimaryTangentAxis = Vector3.xAxis
+	mover.SecondaryTangentAxis = Vector3.zAxis
+	mover.PlaneVelocity = Vector2.new(v.X, v.Z)
+	mover.Enabled = true
+end
+
+local function driveFull(v: Vector3)
+	mover.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	mover.VectorVelocity = v
+	mover.Enabled = true
+end
+
+local function release()
+	mover.Enabled = false
+end
+
+-- local-only juice ------------------------------------------------------------------
+local function puff(pos: Vector3, color: Color3, size: number)
+	local p = Instance.new("Part")
+	p.Shape = Enum.PartType.Ball
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.Material = Enum.Material.Neon
+	p.Color = color
+	p.Size = Vector3.one
+	p.Position = pos
+	p.Transparency = 0.3
+	p.Parent = workspace
+	TweenService:Create(p, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.one * size,
+		Transparency = 1,
+	}):Play()
+	Debris:AddItem(p, 0.35)
+end
+
+-- moves --------------------------------------------------------------------------------
+local function toRun()
+	setState("Run")
+	release()
+end
+
+local function startSlide()
+	local r = root :: BasePart
+	local v = flat(r.AssemblyLinearVelocity)
+	if v.Magnitude < 10 then return end
+	slideDir = v.Unit
+	local boost = if os.clock() > slideBoostReady then M.SlideBoost else 0
+	slideBoostReady = os.clock() + M.SlideBoostCooldown
+	slideSpeed = math.min(math.max(v.Magnitude, speed) + boost, M.MaxSpeed)
+	setState("Slide")
+	puff(r.Position - Vector3.new(0, 2.5, 0), elementColor(), 6)
+end
+
+local function endSlide()
+	speed = math.max(M.BaseSpeed, slideSpeed) -- momentum carries out of the slide
+	toRun()
+end
+
+local function dash(dir: Vector3, spd: number, time: number)
+	if state == "Slide" then endSlide() end
+	dashDir, dashSpeed, stateTimer = dir, spd, time
+	setState("Dash")
+	fovBoost = 14
+	puff((root :: BasePart).Position, elementColor(), 8)
+end
+
+local function lookDir(): Vector3
+	local look = flat(camera.CFrame.LookVector)
+	return if look.Magnitude > 0.01 then look.Unit else (root :: BasePart).CFrame.LookVector
+end
+
+local function tryDash()
+	if not (hum and root) or state == "Dash" or state == "WallRun" or os.clock() < dashReady or stunned() then return end
+	if not grounded() then
+		if airDashes <= 0 then return end
+		airDashes -= 1
+	end
+	dashReady = os.clock() + M.DashCooldown
+	local dir = if hum.MoveDirection.Magnitude > 0.1 then hum.MoveDirection.Unit else lookDir()
+	dash(dir, math.max(M.DashSpeed, speed + 25), M.DashTime)
+end
+
+local function onJump()
+	if not (hum and root) or stunned() then return end
+	if state == "WallRun" then
+		local out = wallNormal * M.WallJumpOut + wallDir * speed
+		toRun()
+		wallCooldown = os.clock() + 0.3
+		root.AssemblyLinearVelocity = Vector3.new(out.X, M.WallJumpUp, out.Z)
+		lockVel, lockUntil = flat(out), os.clock() + M.WallJumpLock
+		speed = math.min(flat(out).Magnitude, M.MaxSpeed)
+		airDashes = 1
+		puff(root.Position - wallNormal * 1.5, elementColor(), 7)
+	elseif state == "Slide" then
+		endSlide() -- slide-hop: keep the slide speed and launch
+		speed = math.min(speed + 4, M.MaxSpeed)
+		root.AssemblyLinearVelocity = slideDir * speed + Vector3.new(0, M.JumpPower + 4, 0)
+	end
+end
+
+local function useAbility()
+	if not (hum and root) or stunned() then return end
+	local name = player:GetAttribute("Element") :: string?
+	if not name or not Config.Elements[name] or os.clock() < MovementController.AbilityReady then return end
+	local cd = Config.cooldown(name, player:GetAttribute("IsIt") == true, ReplicatedStorage:GetAttribute("Frenzy") == true)
+	MovementController.AbilityCooldown = cd
+	MovementController.AbilityReady = os.clock() + cd
+
+	local look = lookDir()
+	local vel = root.AssemblyLinearVelocity
+	local payload = nil
+	if name == "Fire" then
+		dash(look, math.max(speed + 35, 75), 0.45)
+	elseif name == "Frost" then
+		root.AssemblyLinearVelocity = vel + Vector3.new(0, 30, 0)
+	elseif name == "Wind" then
+		if state == "Slide" then endSlide() elseif state ~= "Run" then toRun() end
+		root.AssemblyLinearVelocity = flat(vel) * 1.15 + Vector3.new(0, A.WindLaunch, 0)
+		glideUntil = os.clock() + A.WindGlideTime
+	elseif name == "Earth" then
+		if state == "Slide" then endSlide() elseif state ~= "Run" then toRun() end
+		root.AssemblyLinearVelocity = flat(vel) + Vector3.new(0, A.EarthLaunch, 0)
+	elseif name == "Storm" then
+		local from = root.Position
+		local hit = workspace:Raycast(from, look * A.StormRange, rayParams)
+		local to = from + look * (if hit then math.max(hit.Distance - 3, 0) else A.StormRange)
+		root.CFrame = CFrame.lookAt(to, to + look)
+		speed = math.min(speed + 12, M.MaxSpeed)
+		payload = { from = from, to = to }
+	end
+	fovBoost = 18
+	shake = 0.15
+	abilityRemote:FireServer(payload)
+end
+
+local function findWall(): RaycastResult?
+	local r = root :: BasePart
+	local right = r.CFrame.RightVector
+	for _, side in { right, -right } do
+		local hit = workspace:Raycast(r.Position, side * M.WallReach, rayParams)
+		if hit and math.abs(hit.Normal.Y) < 0.25 then return hit end
+	end
+	return nil
+end
+
+local function checkFloor(): RaycastResult?
+	local r = root :: BasePart
+	local hit = workspace:Raycast(r.Position, Vector3.new(0, -4.5, 0), rayParams)
+	if not hit then return nil end
+	local pad = hit.Instance:GetAttribute("JumpPad") :: number?
+	if pad and os.clock() > padReady then
+		padReady = os.clock() + 0.5
+		if state == "Slide" then endSlide() elseif state ~= "Run" then toRun() end
+		r.AssemblyLinearVelocity = flat(r.AssemblyLinearVelocity) + Vector3.new(0, pad, 0)
+		airDashes = 1
+		fovBoost = 16
+		puff(hit.Position, hit.Instance.Color, 12)
+	end
+	local boost = hit.Instance:GetAttribute("Boost") :: number?
+	if boost then
+		speed = math.max(speed, boost)
+		if state == "Slide" then slideSpeed = math.max(slideSpeed, boost) end
+	end
+	return hit
+end
+
+-- per-frame -------------------------------------------------------------------------------
+local function step(dt: number)
+	local h, r = hum, root
+	if not (h and r and r.Parent and h.Health > 0) then return end
+	local t = os.clock()
+	local mult = if stunned() then 0 elseif slowed() then M.SlowMult else 1
+	local onGround = grounded()
+	local vel = r.AssemblyLinearVelocity
+	local fv = flat(vel)
+	local moving = h.MoveDirection.Magnitude > 0.1
+
+	if onGround then
+		airDashes = 1
+		groundTime += dt
+	else
+		groundTime = 0
+	end
+	local floorHit = checkFloor()
+	h.JumpPower = if mult == 0 then 0 else M.JumpPower
+
+	glide.Enabled = t < glideUntil and not onGround and vel.Y < 5
+	if glide.Enabled then
+		glide.Force = Vector3.new(0, r.AssemblyMass * workspace.Gravity * A.WindGlideLift, 0)
+	end
+
+	if state == "Run" then
+		if t < lockUntil then driveHorizontal(lockVel) else release() end
+		if onGround then
+			if moving then
+				if speed < M.RunMax then
+					speed = math.min(speed + M.RunAccel * dt, M.RunMax)
+				elseif groundTime > M.BhopWindow then
+					speed = math.max(M.RunMax, speed - M.GroundDecay * dt)
+				end
+				if fv.Magnitude > 8 and h.MoveDirection:Dot(fv.Unit) < -0.5 then
+					speed = math.max(M.BaseSpeed, speed - 60 * dt) -- hard reverse costs momentum
+				end
+			else
+				speed = math.max(M.BaseSpeed, speed - 80 * dt)
+			end
+			if slideHeld and fv.Magnitude > 10 then startSlide() end -- land into a held slide
+		elseif moving and t > wallCooldown and fv.Magnitude > 14 and vel.Y > -60 then
+			local hit = findWall()
+			if hit then
+				wallNormal = flat(hit.Normal).Unit
+				local along = wallNormal:Cross(Vector3.yAxis)
+				wallDir = if along:Dot(fv) < 0 then -along else along
+				stateTimer = M.WallRunTime
+				airDashes = 1
+				lockUntil = 0
+				speed = math.max(speed, 28)
+				setState("WallRun")
+			end
+		end
+		h.WalkSpeed = speed * mult
+	elseif state == "Slide" then
+		local gain = if floorHit then flat(floorHit.Normal):Dot(slideDir) * M.SlopePull else 0
+		slideSpeed = math.clamp(slideSpeed + (gain - M.SlideFriction) * dt, 0, M.MaxSpeed)
+		if moving then slideDir = (slideDir + h.MoveDirection * dt * 2).Unit end
+		driveHorizontal(slideDir * slideSpeed * mult)
+		h.WalkSpeed = slideSpeed * mult
+		if not slideHeld or slideSpeed < M.SlideMin or (not onGround and not floorHit) then
+			endSlide() -- also when sliding off an edge: the speed goes with you into the air
+		end
+	elseif state == "Dash" then
+		stateTimer -= dt
+		driveFull(dashDir * dashSpeed * math.max(mult, 0.3))
+		if stateTimer <= 0 then
+			toRun()
+			speed = math.min(math.max(speed, dashSpeed * 0.6), M.MaxSpeed)
+			r.AssemblyLinearVelocity = dashDir * speed
+		end
+	elseif state == "WallRun" then
+		stateTimer -= dt
+		local hit = workspace:Raycast(r.Position, -wallNormal * (M.WallReach + 1), rayParams)
+		if onGround or stateTimer <= 0 or not hit or not moving then
+			toRun()
+			wallCooldown = t + 0.35
+		else
+			wallNormal = flat(hit.Normal).Unit
+			speed = math.min(speed + 3 * dt, M.MaxSpeed)
+			local sink = -1 - (1 - stateTimer / M.WallRunTime) * 16 -- gravity creeps back in
+			driveFull(wallDir * speed * mult + Vector3.new(0, sink, 0) - wallNormal * 3)
+		end
+	end
+
+	MovementController.Speed = fv.Magnitude
+	trail.Enabled = fv.Magnitude > 30
+	trail.Color = ColorSequence.new(elementColor())
+end
+
+local function cameraStep(dt: number)
+	local h, r = hum, root
+	if not (h and r and r.Parent) then return end
+	local sp = flat(r.AssemblyLinearVelocity).Magnitude
+	fovBoost = math.max(0, fovBoost - dt * 40)
+	local targetFov = 70 + math.clamp((sp - 18) * 0.45, 0, 28) + fovBoost
+	camera.FieldOfView += (targetFov - camera.FieldOfView) * math.min(1, dt * 8)
+
+	local targetRoll = 0
+	if state == "WallRun" then
+		targetRoll = if wallNormal:Dot(camera.CFrame.RightVector) > 0 then -10 else 10
+	elseif state == "Slide" then
+		targetRoll = 3
+	end
+	roll += (targetRoll - roll) * math.min(1, dt * 10)
+	local cf = camera.CFrame * CFrame.Angles(0, 0, math.rad(roll))
+	if shake > 0 then
+		shake -= dt
+		cf *= CFrame.Angles((math.random() - 0.5) * 0.02, (math.random() - 0.5) * 0.02, 0)
+	end
+	camera.CFrame = cf
+	h.CameraOffset = h.CameraOffset:Lerp(if state == "Slide" then Vector3.new(0, -1.6, 0) else Vector3.zero, math.min(1, dt * 12))
+end
+
+local function setupCharacter(char: Model)
+	local h = char:WaitForChild("Humanoid") :: Humanoid
+	local r = char:WaitForChild("HumanoidRootPart") :: BasePart
+	h.UseJumpPower = true
+	h.JumpPower = M.JumpPower
+	rayParams.FilterDescendantsInstances = { char }
+
+	local att = Instance.new("Attachment")
+	att.Name = "FlowAttachment"
+	att.Parent = r
+	mover = Instance.new("LinearVelocity")
+	mover.Attachment0 = att
+	mover.RelativeTo = Enum.ActuatorRelativeTo.World
+	mover.MaxForce = 1e6
+	mover.Enabled = false
+	mover.Parent = r
+	glide = Instance.new("VectorForce")
+	glide.Attachment0 = att
+	glide.RelativeTo = Enum.ActuatorRelativeTo.World
+	glide.ApplyAtCenterOfMass = true
+	glide.Enabled = false
+	glide.Parent = r
+	local top = Instance.new("Attachment")
+	top.Position = Vector3.new(0, 1, 0)
+	top.Parent = r
+	local bottom = Instance.new("Attachment")
+	bottom.Position = Vector3.new(0, -1, 0)
+	bottom.Parent = r
+	trail = Instance.new("Trail")
+	trail.Attachment0 = top
+	trail.Attachment1 = bottom
+	trail.Lifetime = 0.35
+	trail.LightEmission = 1
+	trail.Transparency = NumberSequence.new(0.3, 1)
+	trail.WidthScale = NumberSequence.new(1, 0)
+	trail.Enabled = false
+	trail.Parent = r
+
+	speed, airDashes, glideUntil, lockUntil = M.BaseSpeed, 1, 0, 0
+	setState("Run")
+	hum, root = h, r
+end
+
+function MovementController.shake(secs: number)
+	shake = secs
+end
+
+function MovementController.init(remotes: Folder)
+	abilityRemote = remotes:WaitForChild("Ability") :: RemoteEvent
+	pickRemote = remotes:WaitForChild("PickElement") :: RemoteEvent
+
+	player.CharacterAdded:Connect(function(char)
+		hum, root = nil, nil
+		setupCharacter(char)
+	end)
+	if player.Character then task.spawn(setupCharacter, player.Character) end
+
+	local numberKeys = {
+		[Enum.KeyCode.One] = 1, [Enum.KeyCode.Two] = 2, [Enum.KeyCode.Three] = 3,
+		[Enum.KeyCode.Four] = 4, [Enum.KeyCode.Five] = 5,
+	}
+	UserInputService.InputBegan:Connect(function(input, processed)
+		if UserInputService:GetFocusedTextBox() then return end
+		local k = input.KeyCode
+		-- jump keys are often marked processed by the default controls, so check them first
+		if k == Enum.KeyCode.Space or k == Enum.KeyCode.ButtonA then
+			onJump()
+			return
+		end
+		if processed then return end
+		if k == Enum.KeyCode.LeftShift or k == Enum.KeyCode.ButtonX then
+			tryDash()
+		elseif k == Enum.KeyCode.C or k == Enum.KeyCode.LeftControl or k == Enum.KeyCode.ButtonB then
+			slideHeld = true
+			if root and state == "Run" and grounded() then startSlide() end
+		elseif k == Enum.KeyCode.E or k == Enum.KeyCode.Q or k == Enum.KeyCode.ButtonY then
+			useAbility()
+		elseif numberKeys[k] then
+			MovementController.pick(Config.ElementOrder[numberKeys[k]])
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		local k = input.KeyCode
+		if k == Enum.KeyCode.C or k == Enum.KeyCode.LeftControl or k == Enum.KeyCode.ButtonB then
+			slideHeld = false
+		end
+	end)
+
+	RunService.Heartbeat:Connect(step)
+	RunService:BindToRenderStep("FlowCamera", Enum.RenderPriority.Camera.Value + 1, cameraStep)
+end
+
+function MovementController.pick(name: string)
+	pickRemote:FireServer(name)
+end
+
+return MovementController
+]]></ProtectedString></Properties></Item>
+</Item>
+</Item>
+</Item>
+</roblox>
