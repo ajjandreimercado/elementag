@@ -40,6 +40,9 @@ local MOVE_NAMES = {
 	Pad = "LAUNCH",
 	WallRun = "WALL RUN",
 	Ability = "ELEMENT",
+	Vault = "VAULT",
+	Mantle = "MANTLE",
+	Climb = "WALL CLIMB",
 }
 
 function FxController.init(remotes: Folder)
@@ -109,7 +112,12 @@ function FxController.init(remotes: Folder)
 
 	Movement.Event.Event:Connect(function(kind: string, info: any)
 		if kind == "Dash" then
-			play(SFX.swoosh, 0.6, 1.2)
+			play(SFX.swoosh, 0.6, if info == 0 then 1.2 else 1.5)
+		elseif kind == "Vault" or kind == "Mantle" then
+			play(SFX.swoosh, 0.4, 0.8)
+			play(SFX.land, 0.3, 1.3)
+		elseif kind == "Climb" then
+			play(SFX.land, 0.35, 1.5)
 		elseif kind == "Slide" then
 			play(SFX.swoosh, 0.5, 0.6)
 		elseif kind == "SlideHop" then

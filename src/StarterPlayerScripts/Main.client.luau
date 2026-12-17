@@ -6,6 +6,6 @@ local remotes = ReplicatedStorage:WaitForChild("Remotes") :: Folder
 local Controllers = script.Parent:WaitForChild("Controllers")
 
 require(Controllers.MovementController).init(remotes)
-require(Controllers.AnimationController).init()
+require(Controllers.AnimationController).init(remotes)
 require(Controllers.FxController).init(remotes)
 require(Controllers.HudController).init(remotes)

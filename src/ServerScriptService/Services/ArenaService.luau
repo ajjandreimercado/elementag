@@ -165,6 +165,23 @@ function ArenaService.init()
 		jumpPad(Vector3.new(math.cos(a), 0, math.sin(a)) * 95, 150)
 	end
 
+	-- parkour furniture: low barriers to speed-vault, chest-high ledges to mantle onto
+	for k = 0, 3 do
+		local a = math.rad(45 + 90 * k)
+		local c = Vector3.new(math.cos(a), 0, math.sin(a)) * 72
+		local cf = CFrame.lookAt(c, Vector3.zero) * CFrame.Angles(0, math.rad(90), 0)
+		make("Part", Vector3.new(12, 3, 2), cf * CFrame.new(0, 1.5, 0), STONE, Enum.Material.Concrete)
+		neon(Vector3.new(12.2, 0.3, 2.2), cf * CFrame.new(0, 3, 0), GLOW)
+	end
+	for k = 0, 7 do
+		local a = math.rad(22.5 + 45 * k)
+		local c = Vector3.new(math.cos(a), 0, math.sin(a)) * 160
+		local cf = CFrame.lookAt(c, Vector3.zero)
+		make("Part", Vector3.new(12, 6, 12), cf * CFrame.new(0, 3, 0), STONE)
+		neon(Vector3.new(12.2, 0.3, 12.2), cf * CFrame.new(0, 6, 0), GLOW2)
+		make("Part", Vector3.new(10, 3, 2), cf * CFrame.new(0, 1.5, 12), STONE, Enum.Material.Concrete) -- vault step in front
+	end
+
 	-- scattered floating platforms
 	local rng = Random.new(42)
 	for _ = 1, 16 do

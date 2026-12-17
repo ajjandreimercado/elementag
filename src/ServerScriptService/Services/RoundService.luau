@@ -61,10 +61,9 @@ local function tag(tagger: Player, victim: Player)
 	local color = Config.Elements[tagger:GetAttribute("Element") :: string].Color
 	local root = Effects.root(victim)
 	if root then
-		Effects.burst(root.Position, color, 14, 0.5)
-		Effects.ring(root.Position, color, 40, 0.6)
+		Effects.impact(root.Position, color, 1)
 	end
-	fx:FireAllClients("Tag", tagger.DisplayName, victim.DisplayName, color)
+	fx:FireAllClients("Tag", tagger.DisplayName, victim.DisplayName, color, tagger.UserId, victim.UserId)
 end
 
 -- Distance check is more reliable than Touched for fast, client-owned characters.

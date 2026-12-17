@@ -65,6 +65,70 @@ function Effects.bolt(from: Vector3, to: Vector3, color: Color3)
 	end
 end
 
+-- A short light flash: makes impacts light up the arena around them.
+function Effects.flash(pos: Vector3, color: Color3, range: number, time: number)
+	local holder = Effects.ghost(Enum.PartType.Block, Vector3.one, CFrame.new(pos), color)
+	holder.Transparency = 1
+	local light = Instance.new("PointLight")
+	light.Color = color
+	light.Range = range
+	light.Brightness = 6
+	light.Shadows = false
+	light.Parent = holder
+	TweenService:Create(light, TweenInfo.new(time, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Brightness = 0 }):Play()
+	Debris:AddItem(holder, time + 0.1)
+end
+
+-- One-shot particle burst at a point.
+function Effects.particles(pos: Vector3, color: Color3, count: number, speed: number, size: number, life: number, drag: number?)
+	local holder = Effects.ghost(Enum.PartType.Block, Vector3.one, CFrame.new(pos), color)
+	holder.Transparency = 1
+	local e = Instance.new("ParticleEmitter")
+	e.Color = ColorSequence.new(color)
+	e.LightEmission = 0.8
+	e.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, size), NumberSequenceKeypoint.new(1, 0) })
+	e.Transparency = NumberSequence.new(0.1, 1)
+	e.Lifetime = NumberRange.new(life * 0.5, life)
+	e.Speed = NumberRange.new(speed * 0.4, speed)
+	e.SpreadAngle = Vector2.new(180, 180)
+	e.Drag = drag or 4
+	e.Rate = 0
+	e.Parent = holder
+	e:Emit(count)
+	Debris:AddItem(holder, life + 0.2)
+end
+
+-- Rock chunks thrown out from a point (they fall through the floor and vanish).
+function Effects.debris(pos: Vector3, color: Color3, count: number, power: number)
+	for _ = 1, count do
+		local s = math.random() * 1.2 + 0.6
+		local rock = Instance.new("Part")
+		rock.Size = Vector3.new(s, s * 0.8, s)
+		rock.CFrame = CFrame.new(pos) * CFrame.Angles(math.random() * 6, math.random() * 6, math.random() * 6)
+		rock.Color = color
+		rock.Material = Enum.Material.Rock
+		rock.CanCollide = false
+		rock.CanQuery = false
+		rock.CanTouch = false
+		rock.Massless = true
+		local a = math.random() * math.pi * 2
+		rock.AssemblyLinearVelocity = Vector3.new(math.cos(a) * power, power * (0.8 + math.random()), math.sin(a) * power)
+		rock.AssemblyAngularVelocity = Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 20
+		rock.Parent = folder
+		TweenService:Create(rock, TweenInfo.new(0.5, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 0, false, 0.9), { Transparency = 1 }):Play()
+		Debris:AddItem(rock, 1.5)
+	end
+end
+
+-- The standard layered hit: core flash, shockwave ring, sparks and light, in one call.
+function Effects.impact(pos: Vector3, color: Color3, scale: number)
+	Effects.burst(pos, Color3.new(1, 1, 1), 2.5 * scale, 0.15)
+	Effects.burst(pos, color, 7 * scale, 0.4)
+	Effects.ring(pos, color, 34 * scale, 0.55)
+	Effects.particles(pos, color, math.floor(24 * scale), 45 * scale, 0.5, 0.5)
+	Effects.flash(pos, color, 22 * scale, 0.45)
+end
+
 function Effects.characterFilter(): RaycastParams
 	local list = {}
 	for _, p in Players:GetPlayers() do

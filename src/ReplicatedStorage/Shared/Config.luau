@@ -42,10 +42,24 @@ Config.Movement = {
 	JumpBuffer = 0.15, -- a jump pressed this early before landing still fires
 	FlipTime = 0.55,
 	HardLanding = -55, -- fall speed that counts as a hard landing
+	RollLanding = -70, -- falling faster than this while moving fast = parkour roll
+	ClimbTime = 0.55, -- run up a wall you hit head-on
+	ClimbSpeed = 32,
+	ClimbKickOut = 30, -- jump off a climb: backflip away from the wall
+	ClimbKickUp = 48,
+	VaultMaxHeight = 3.8, -- obstacles up to this get a speed vault (keeps momentum)
+	MantleMaxHeight = 7.5, -- up to this you pull yourself up
+	VaultTime = 0.3,
+	MantleTime = 0.45,
+	KnockbackOut = 45, -- getting tagged shoves you away from the tagger
+	KnockbackUp = 22,
 }
 
 -- Animation poses the client can report; the server only accepts these.
-Config.Poses = { Run = true, Slide = true, Dash = true, WallRun = true, Glide = true, Flip = true }
+Config.Poses = {
+	Run = true, Slide = true, Dash = true, WallRun = true, Glide = true, Flip = true,
+	Climb = true, Vault = true, Mantle = true, Cast = true,
+}
 
 export type Element = {
 	Color: Color3,
@@ -88,6 +102,7 @@ Config.Abilities = {
 	StormRange = 42,
 	StormJoltRadius = 10,
 	StormJolt = 0.8,
+	CastTime = 0.45, -- length of the cast animation (the effect itself is instant)
 }
 
 function Config.cooldown(name: string, isIt: boolean?, frenzy: boolean?): number
