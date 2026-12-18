@@ -387,18 +387,17 @@ end
 return AbilityService
 ]]></ProtectedString></Properties></Item>
 <Item class="ModuleScript" referent="RBX9"><Properties><string name="Name">ArenaService</string><ProtectedString name="Source"><![CDATA[--!strict
--- Builds the neon arena in code: ramps to slide down, wall-run lanes, wall-jump gauntlets,
--- jump pads, boost strips and floating platforms. Also sets the night-neon lighting.
+-- Builds the arena in code: ramps to slide down, wall-run lanes, wall-jump gauntlets,
+-- jump pads, boost strips, vault barriers, ledges and floating platforms.
+-- Plain grey test-environment look with neutral daylight while the game is in development.
 local Lighting = game:GetService("Lighting")
 
 local ArenaService = {}
 
-local FLOOR = Color3.fromRGB(32, 34, 48)
-local STONE = Color3.fromRGB(52, 56, 76)
-local GLOW = Color3.fromRGB(90, 200, 255)
-local GLOW2 = Color3.fromRGB(255, 80, 200)
-local PAD = Color3.fromRGB(80, 255, 140)
-local BOOST = Color3.fromRGB(255, 220, 60)
+local FLOOR = Color3.fromRGB(110, 110, 115)
+local STONE = Color3.fromRGB(160, 160, 165)
+local PAD = Color3.fromRGB(90, 180, 110) -- flat colours so pads and strips are still easy to spot
+local BOOST = Color3.fromRGB(220, 190, 70)
 local DIRS = { Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis }
 
 local arena: Folder
@@ -409,16 +408,10 @@ local function make(class: string, size: Vector3, cf: CFrame, color: Color3, mat
 	p.Size = size
 	p.CFrame = cf
 	p.Color = color
-	p.Material = material or Enum.Material.Slate
+	p.Material = material or Enum.Material.SmoothPlastic
 	p.TopSurface = Enum.SurfaceType.Smooth
 	p.BottomSurface = Enum.SurfaceType.Smooth
 	p.Parent = arena
-	return p
-end
-
-local function neon(size: Vector3, cf: CFrame, color: Color3): BasePart
-	local p = make("Part", size, cf, color, Enum.Material.Neon)
-	p.CanCollide = false
 	return p
 end
 
@@ -429,32 +422,16 @@ local function jumpPad(pos: Vector3, power: number)
 	p.Size = Vector3.new(1, 10, 10)
 	p.CFrame = CFrame.new(pos.X, pos.Y + 0.5, pos.Z) * CFrame.Angles(0, 0, math.rad(90))
 	p.Color = PAD
-	p.Material = Enum.Material.Neon
+	p.Material = Enum.Material.SmoothPlastic
 	p:SetAttribute("JumpPad", power)
 	p.Parent = arena
 end
 
 local function buildLighting()
-	Lighting.ClockTime = 0.3
+	Lighting.ClockTime = 14
 	Lighting.Brightness = 2
-	Lighting.Ambient = Color3.fromRGB(70, 60, 110)
-	Lighting.OutdoorAmbient = Color3.fromRGB(90, 80, 140)
-	local atmo = Instance.new("Atmosphere")
-	atmo.Density = 0.32
-	atmo.Color = Color3.fromRGB(120, 100, 200)
-	atmo.Decay = Color3.fromRGB(60, 30, 110)
-	atmo.Glare = 0.4
-	atmo.Haze = 1.5
-	atmo.Parent = Lighting
-	local bloom = Instance.new("BloomEffect")
-	bloom.Intensity = 1
-	bloom.Size = 24
-	bloom.Threshold = 0.9
-	bloom.Parent = Lighting
-	local cc = Instance.new("ColorCorrectionEffect")
-	cc.Saturation = 0.15
-	cc.Contrast = 0.1
-	cc.Parent = Lighting
+	Lighting.Ambient = Color3.fromRGB(70, 70, 70)
+	Lighting.OutdoorAmbient = Color3.fromRGB(128, 128, 128)
 end
 
 function ArenaService.init()
@@ -468,49 +445,33 @@ function ArenaService.init()
 
 	buildLighting()
 
-	-- floor + grid
+	-- floor
 	make("Part", Vector3.new(424, 4, 424), CFrame.new(0, -2, 0), FLOOR)
-	local gridColor = GLOW:Lerp(FLOOR, 0.6)
-	for i = -200, 200, 40 do
-		neon(Vector3.new(0.4, 0.05, 420), CFrame.new(i, 0.03, 0), gridColor)
-		neon(Vector3.new(420, 0.05, 0.4), CFrame.new(0, 0.03, i), gridColor)
-	end
 
 	-- perimeter walls: tall and wall-runnable
 	for _, d in DIRS do
 		local cf = CFrame.lookAt(d * 212 + Vector3.new(0, 30, 0), Vector3.new(0, 30, 0))
-		make("Part", Vector3.new(424, 60, 4), cf, STONE, Enum.Material.Concrete)
-		for _, y in { -22, 0, 22 } do
-			neon(Vector3.new(424, 0.6, 0.4), cf * CFrame.new(0, y, -2.1), GLOW2)
-		end
+		make("Part", Vector3.new(424, 60, 4), cf, STONE)
 	end
 
 	-- the Core: central plateau, spire and four slide ramps with boost strips at the foot
 	make("Part", Vector3.new(60, 20, 60), CFrame.new(0, 10, 0), STONE)
 	for _, d in DIRS do
-		neon(Vector3.new(60, 0.6, 60) - Vector3.new(math.abs(d.X), 0, math.abs(d.Z)) * 59, CFrame.new(d * 30 + Vector3.new(0, 20, 0)), GLOW)
 		local rampPos = d * 60 + Vector3.new(0, 10, 0)
 		-- WedgePart's high edge is at local +Z, so looking outward puts the top against the Core
 		make("WedgePart", Vector3.new(24, 20, 60), CFrame.lookAt(rampPos, rampPos + d), STONE)
 		local stripPos = d * 100 + Vector3.new(0, 0.1, 0)
-		local strip = neon(Vector3.new(14, 0.2, 20), CFrame.lookAt(stripPos, stripPos + d), BOOST)
-		strip.CanCollide = true -- floor rays only see collidable parts
+		local strip = make("Part", Vector3.new(14, 0.2, 20), CFrame.lookAt(stripPos, stripPos + d), BOOST)
 		strip:SetAttribute("Boost", 60)
 	end
-	make("Part", Vector3.new(8, 70, 8), CFrame.new(0, 55, 0), STONE, Enum.Material.Concrete)
-	for y = 30, 85, 11 do
-		neon(Vector3.new(8.4, 0.6, 8.4), CFrame.new(0, y, 0), GLOW2)
-	end
-	local crown = neon(Vector3.new(10, 10, 10), CFrame.new(0, 95, 0), GLOW)
-	crown.Shape = Enum.PartType.Ball
-	crown.Size = Vector3.new(10, 10, 10)
+	make("Part", Vector3.new(8, 70, 8), CFrame.new(0, 55, 0), STONE)
 
 	local spawn = Instance.new("SpawnLocation")
 	spawn.Anchored = true
 	spawn.Size = Vector3.new(14, 1, 14)
 	spawn.CFrame = CFrame.new(0, 20.5, 18)
-	spawn.Color = GLOW
-	spawn.Material = Enum.Material.Neon
+	spawn.Color = Color3.fromRGB(200, 200, 205)
+	spawn.Material = Enum.Material.SmoothPlastic
 	spawn.Duration = 0
 	spawn.Parent = arena
 
@@ -521,9 +482,7 @@ function ArenaService.init()
 		local base = CFrame.lookAt(c, Vector3.zero)
 		for _, side in { -1, 1 } do
 			local w = base * CFrame.new(side * 9, 16, 0)
-			make("Part", Vector3.new(2, 32, 80), w, STONE, Enum.Material.Concrete)
-			neon(Vector3.new(2.2, 0.6, 80), w * CFrame.new(0, 16, 0), GLOW)
-			neon(Vector3.new(2.2, 0.4, 80), w, GLOW:Lerp(FLOOR, 0.3))
+			make("Part", Vector3.new(2, 32, 80), w, STONE)
 		end
 	end
 
@@ -532,8 +491,7 @@ function ArenaService.init()
 		for i = 0, 4 do
 			local x = sx * (118 + i * 18)
 			local z = if i % 2 == 0 then 8 else -8
-			make("Part", Vector3.new(16, 40, 2), CFrame.new(x, 20, z), STONE, Enum.Material.Concrete)
-			neon(Vector3.new(16, 0.6, 2.2), CFrame.new(x, 40, z), GLOW2)
+			make("Part", Vector3.new(16, 40, 2), CFrame.new(x, 20, z), STONE)
 		end
 	end
 
@@ -542,7 +500,6 @@ function ArenaService.init()
 		for i = 0, 6 do
 			local pos = d * (110 + i * 14) + Vector3.new(if i % 2 == 0 then 10 else -10, 8 + i * 6, 0)
 			make("Part", Vector3.new(12, 2, 12), CFrame.new(pos), STONE)
-			neon(Vector3.new(12.2, 0.3, 12.2), CFrame.new(pos + Vector3.new(0, 1, 0)), GLOW)
 			if i == 6 then jumpPad(pos + Vector3.new(0, 1, 0), 120) end
 		end
 	end
@@ -558,16 +515,14 @@ function ArenaService.init()
 		local a = math.rad(45 + 90 * k)
 		local c = Vector3.new(math.cos(a), 0, math.sin(a)) * 72
 		local cf = CFrame.lookAt(c, Vector3.zero) * CFrame.Angles(0, math.rad(90), 0)
-		make("Part", Vector3.new(12, 3, 2), cf * CFrame.new(0, 1.5, 0), STONE, Enum.Material.Concrete)
-		neon(Vector3.new(12.2, 0.3, 2.2), cf * CFrame.new(0, 3, 0), GLOW)
+		make("Part", Vector3.new(12, 3, 2), cf * CFrame.new(0, 1.5, 0), STONE)
 	end
 	for k = 0, 7 do
 		local a = math.rad(22.5 + 45 * k)
 		local c = Vector3.new(math.cos(a), 0, math.sin(a)) * 160
 		local cf = CFrame.lookAt(c, Vector3.zero)
 		make("Part", Vector3.new(12, 6, 12), cf * CFrame.new(0, 3, 0), STONE)
-		neon(Vector3.new(12.2, 0.3, 12.2), cf * CFrame.new(0, 6, 0), GLOW2)
-		make("Part", Vector3.new(10, 3, 2), cf * CFrame.new(0, 1.5, 12), STONE, Enum.Material.Concrete) -- vault step in front
+		make("Part", Vector3.new(10, 3, 2), cf * CFrame.new(0, 1.5, 12), STONE) -- vault step in front
 	end
 
 	-- scattered floating platforms
@@ -1086,7 +1041,9 @@ require(Controllers.HudController).init(remotes)
 --
 -- How it works
 --   Roblox's default animations still play underneath. Each frame, after the Animator has written
---   Motor6D.Transform (PreSimulation), we blend our own pose over it per joint.
+--   each joint's Transform (PreSimulation), we blend our own pose over it per joint, then write the
+--   result again just before rendering (PreRender) so nothing overwrites it in between.
+--   Joints can be Motor6D (classic rigs) or AnimationConstraint (Roblox's newer joint system).
 --   Every joint angle and blend weight is driven by a damped spring, not a lerp, so poses arrive with
 --   anticipation, slight overshoot and follow-through instead of snapping.
 --   On top of the pose sit additive layers: lean with speed, banking into turns, torso inertia from
@@ -1128,7 +1085,7 @@ local GHOST_PARTS = {
 
 type Angles = { [string]: Vector3 }
 type Target = { j: Angles, weight: number, pos: Vector3, freq: number, damp: number }
-type JointState = { motor: Motor6D, ang: Vector3, angV: Vector3, w: number, wV: number }
+type JointState = { motor: any, ang: Vector3, angV: Vector3, w: number, wV: number, base: CFrame, out: CFrame? }
 type IKEntry = { ctl: IKControl, target: Attachment, w: number }
 
 local rigs: { [Model]: any } = {}
@@ -1178,12 +1135,14 @@ local function ease(p: number): number -- ease-out for spins: fast start, soft f
 end
 
 -- static poses -------------------------------------------------------------------------------
+-- Baseball-style power slide: hips low and turned a little sideways, lead leg straight out,
+-- trail leg folded under, back hand dragging on the floor, front arm up for balance.
 local SLIDE: Angles = {
-	Root = V(48), Waist = V(-22), Neck = V(-18),
-	RightHip = V(42), RightKnee = V(-6), -- lead leg straight
-	LeftHip = V(12, 0, -12), LeftKnee = V(-88), -- trail leg tucked under
-	RightShoulder = V(-28, 0, 38), RightElbow = V(18), -- hand skims the floor
-	LeftShoulder = V(68, 0, -22), LeftElbow = V(42),
+	Root = V(55, 18, -6), Waist = V(-28, -12, 4), Neck = V(-22, -8, 0),
+	RightHip = V(38, 0, 6), RightKnee = V(-4), -- lead leg straight
+	LeftHip = V(-5, 0, -18), LeftKnee = V(-110), -- trail leg folded under
+	RightShoulder = V(-35, 0, 45), RightElbow = V(10), -- hand on the floor (IK takes over when available)
+	LeftShoulder = V(80, 0, -30), LeftElbow = V(55),
 }
 local DASH_FWD: Angles = {
 	Root = V(-35), Waist = V(-10), Neck = V(25),
@@ -1252,21 +1211,27 @@ end
 local function targetFor(rig: any, pose: string, side: number): Target
 	local s = math.sin(rig.phase)
 	if pose == "Slide" then
-		return T(SLIDE, 1, V(0, -2.1, 0), 5, 0.65)
+		local p = table.clone(SLIDE)
+		if rig.hasIK then p.RightShoulder, p.RightElbow = nil, nil end
+		return T(p, 1, V(0, -2.2, 0), 6, 0.65)
 	elseif pose == "Dash" then
 		local p = if side == 1 then DODGE_RIGHT elseif side == -1 then DODGE_LEFT elseif side == 2 then BACKSTEP else DASH_FWD
 		return T(p, 1, if side == 0 then Vector3.zero else V(0, -0.4, 0), 8, 0.55)
 	elseif pose == "WallRun" then
+		-- written for a wall on the right, mirrored for the left. Feet run along the wall while the
+		-- body tilts away from it, hips shifted toward the wall, high-knee sprint, outer arm pumping.
+		local c = math.cos(rig.phase)
 		local p: Angles = {
-			Root = V(-15, 0, 25), Waist = V(0, 0, -8), Neck = V(10, 0, -12), -- feet on the wall, body tilted off it
-			LeftHip = V(15 + 55 * s), LeftKnee = V(-30 - 60 * math.max(0, -s)),
-			RightHip = V(15 - 55 * s), RightKnee = V(-30 - 60 * math.max(0, s)),
-			LeftShoulder = V(-50 * s, 0, -10), LeftElbow = V(60),
+			Root = V(-18, -10, 34), Waist = V(-6, 8 * s, -10), Neck = V(12, -10, -18),
+			LeftHip = V(25 + 65 * s, 0, 10), LeftKnee = V(-25 - 85 * math.max(0, -s) - 20 * math.abs(c)),
+			RightHip = V(25 - 65 * s, 0, 18), RightKnee = V(-25 - 85 * math.max(0, s) - 20 * math.abs(c)),
+			LeftShoulder = V(-65 * s, 0, -18), LeftElbow = V(85),
 		}
 		if not rig.hasIK then
-			p.RightShoulder, p.RightElbow = V(20, 0, 80), V(30) -- hand on the wall without IK
+			p.RightShoulder, p.RightElbow = V(25, 0, 85), V(25) -- hand on the wall without IK
 		end
-		return T(if side < 0 then mirror(p) else p, 1, Vector3.zero, 9, 0.7)
+		local dir = if side < 0 then -1 else 1
+		return T(if dir < 0 then mirror(p) else p, 1, V(0.7 * dir, -0.3, 0), 10, 0.7)
 	elseif pose == "Climb" then
 		local p: Angles = {
 			Root = V(-8), Neck = V(25),
@@ -1395,20 +1360,54 @@ local function makeIK(hum: Humanoid, kind: Enum.IKControlType, chainRoot: Instan
 	return { ctl = ik, target = target, w = 0 }
 end
 
+-- The joint that drives `partName`. Prefers an active AnimationConstraint (newer avatar joints),
+-- matched by name or by the part it moves, then an enabled Motor6D.
+local function findJoint(char: Model, name: string, partName: string): Instance?
+	local motor: Instance? = nil
+	for _, d in char:GetDescendants() do
+		if d:IsA("AnimationConstraint") and d.Enabled then
+			local a1 = d.Attachment1
+			if d.Name == name or (a1 and a1.Parent and a1.Parent.Name == partName) then return d end
+		elseif d:IsA("Motor6D") and d.Name == name and d.Enabled ~= false then
+			motor = d
+		end
+	end
+	return motor
+end
+
+local warned: { [Model]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local function skip(char: Model, why: string): nil
+	if not warned[char] then
+		warned[char] = true
+		warn(string.format("[ElemenTag] no custom animations for %s: %s", char.Name, why))
+	end
+	return nil
+end
+
 local function buildRig(char: Model): any
 	local hum = char:FindFirstChildOfClass("Humanoid")
 	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not hum or not root or hum.RigType ~= Enum.HumanoidRigType.R15 then return nil end
-	local joints: { [string]: JointState } = {}
-	for name, partName in JOINTS do
-		local part = char:FindFirstChild(partName)
-		local motor = part and part:FindFirstChild(name)
-		if not (motor and motor:IsA("Motor6D")) then return nil end
-		joints[name] = { motor = motor, ang = Vector3.zero, angV = Vector3.zero, w = 0, wV = 0 }
+	if not hum or not root then return nil end -- still loading
+	if hum.RigType ~= Enum.HumanoidRigType.R15 then
+		return skip(char, "avatar is R6. Set Game Settings > Avatar > Avatar Type to R15")
 	end
 	for _, n in { "LeftHand", "RightHand", "LeftFoot", "RightFoot", "UpperTorso", "Head" } do
-		if not char:FindFirstChild(n) then return nil end
+		if not char:FindFirstChild(n) then return nil end -- still loading
 	end
+	local joints: { [string]: JointState } = {}
+	local kinds = {}
+	for name, partName in JOINTS do
+		local motor = findJoint(char, name, partName)
+		if not motor then
+			if char:FindFirstChild(partName) then return skip(char, "found no joint for " .. partName) end
+			return nil
+		end
+		kinds[motor.ClassName] = true
+		joints[name] = { motor = motor, ang = Vector3.zero, angV = Vector3.zero, w = 0, wV = 0, base = CFrame.identity, out = nil }
+	end
+	local kindList = {}
+	for k in kinds do table.insert(kindList, k) end
+	print(string.format("[ElemenTag] animating %s (%s joints)", char.Name, table.concat(kindList, "+")))
 
 	-- IK: hands (walls, ledges, reaching for a tag), feet (uneven ground), head (look at the threat)
 	local ik: { [string]: IKEntry } = {}
@@ -1667,6 +1666,9 @@ local function update(rig: any, dt: number)
 		local shoulder = char:FindFirstChild(if side > 0 then "RightUpperArm" else "LeftUpperArm") :: BasePart
 		local hit = ray(rig, shoulder.Position, rv * side * 5)
 		if hit then hand[name] = hit.Position + hit.Normal * 0.35 + look * 1.0 + up * 0.6 end
+	elseif pose == "Slide" and floor then
+		-- back hand drags on the floor behind the hip
+		hand.RightHand = floor.Position + rv * 1.6 - look * 1.2 + up * 0.25
 	elseif pose == "Climb" then
 		for i, name in { "LeftHand", "RightHand" } do
 			local shoulder = char:FindFirstChild(if i == 1 then "LeftUpperArm" else "RightUpperArm") :: BasePart
@@ -1725,10 +1727,14 @@ local function update(rig: any, dt: number)
 	local breathe = math.sin(now * 1.7) * 1.4 * idle
 	for name, j in rig.joints do
 		local m = j.motor
+		-- the animation's value this frame; if the Animator skipped this joint, Transform still holds
+		-- our last output, so fall back to the last real animation value instead of stacking on it
+		local cur = m.Transform :: CFrame
+		if j.out and cur == j.out then cur = j.base else j.base = cur end
 		local w = math.clamp(j.w, 0, 1)
 		local poseCF = rot(j.ang)
 		if name == "Root" then poseCF = CFrame.new(rig.pos) * poseCF end
-		local t = if w > 0.001 then m.Transform:Lerp(poseCF, w) else m.Transform
+		local t = if w > 0.001 then cur:Lerp(poseCF, w) else cur
 		if name == "Root" then
 			-- whole-body layers, applied in the hip frame
 			local pre = CFrame.new(0, -rig.drop - 0.8 * squash, 0)
@@ -1757,6 +1763,7 @@ local function update(rig: any, dt: number)
 			t *= rot(V(30 * squash))
 		end
 		m.Transform = t
+		j.out = t
 	end
 
 	-- 8. particles and motion trails, tied to the same pose
@@ -1805,8 +1812,17 @@ function AnimationController.init(remotes: Folder)
 			if not char.Parent or not rig.root.Parent then
 				destroyRig(rig)
 				rigs[char] = nil
+				warned[char] = nil
 			else
 				update(rig, dt)
+			end
+		end
+	end)
+	-- write the final pose once more right before rendering, in case anything touched it after us
+	RunService.PreRender:Connect(function()
+		for _, rig in rigs do
+			for _, j in rig.joints do
+				if j.out then j.motor.Transform = j.out end
 			end
 		end
 	end)

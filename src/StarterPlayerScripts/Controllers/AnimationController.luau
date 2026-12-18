@@ -3,7 +3,9 @@
 --
 -- How it works
 --   Roblox's default animations still play underneath. Each frame, after the Animator has written
---   Motor6D.Transform (PreSimulation), we blend our own pose over it per joint.
+--   each joint's Transform (PreSimulation), we blend our own pose over it per joint, then write the
+--   result again just before rendering (PreRender) so nothing overwrites it in between.
+--   Joints can be Motor6D (classic rigs) or AnimationConstraint (Roblox's newer joint system).
 --   Every joint angle and blend weight is driven by a damped spring, not a lerp, so poses arrive with
 --   anticipation, slight overshoot and follow-through instead of snapping.
 --   On top of the pose sit additive layers: lean with speed, banking into turns, torso inertia from
@@ -45,7 +47,7 @@ local GHOST_PARTS = {
 
 type Angles = { [string]: Vector3 }
 type Target = { j: Angles, weight: number, pos: Vector3, freq: number, damp: number }
-type JointState = { motor: Motor6D, ang: Vector3, angV: Vector3, w: number, wV: number }
+type JointState = { motor: any, ang: Vector3, angV: Vector3, w: number, wV: number, base: CFrame, out: CFrame? }
 type IKEntry = { ctl: IKControl, target: Attachment, w: number }
 
 local rigs: { [Model]: any } = {}
@@ -95,12 +97,14 @@ local function ease(p: number): number -- ease-out for spins: fast start, soft f
 end
 
 -- static poses -------------------------------------------------------------------------------
+-- Baseball-style power slide: hips low and turned a little sideways, lead leg straight out,
+-- trail leg folded under, back hand dragging on the floor, front arm up for balance.
 local SLIDE: Angles = {
-	Root = V(48), Waist = V(-22), Neck = V(-18),
-	RightHip = V(42), RightKnee = V(-6), -- lead leg straight
-	LeftHip = V(12, 0, -12), LeftKnee = V(-88), -- trail leg tucked under
-	RightShoulder = V(-28, 0, 38), RightElbow = V(18), -- hand skims the floor
-	LeftShoulder = V(68, 0, -22), LeftElbow = V(42),
+	Root = V(55, 18, -6), Waist = V(-28, -12, 4), Neck = V(-22, -8, 0),
+	RightHip = V(38, 0, 6), RightKnee = V(-4), -- lead leg straight
+	LeftHip = V(-5, 0, -18), LeftKnee = V(-110), -- trail leg folded under
+	RightShoulder = V(-35, 0, 45), RightElbow = V(10), -- hand on the floor (IK takes over when available)
+	LeftShoulder = V(80, 0, -30), LeftElbow = V(55),
 }
 local DASH_FWD: Angles = {
 	Root = V(-35), Waist = V(-10), Neck = V(25),
@@ -169,21 +173,27 @@ end
 local function targetFor(rig: any, pose: string, side: number): Target
 	local s = math.sin(rig.phase)
 	if pose == "Slide" then
-		return T(SLIDE, 1, V(0, -2.1, 0), 5, 0.65)
+		local p = table.clone(SLIDE)
+		if rig.hasIK then p.RightShoulder, p.RightElbow = nil, nil end
+		return T(p, 1, V(0, -2.2, 0), 6, 0.65)
 	elseif pose == "Dash" then
 		local p = if side == 1 then DODGE_RIGHT elseif side == -1 then DODGE_LEFT elseif side == 2 then BACKSTEP else DASH_FWD
 		return T(p, 1, if side == 0 then Vector3.zero else V(0, -0.4, 0), 8, 0.55)
 	elseif pose == "WallRun" then
+		-- written for a wall on the right, mirrored for the left. Feet run along the wall while the
+		-- body tilts away from it, hips shifted toward the wall, high-knee sprint, outer arm pumping.
+		local c = math.cos(rig.phase)
 		local p: Angles = {
-			Root = V(-15, 0, 25), Waist = V(0, 0, -8), Neck = V(10, 0, -12), -- feet on the wall, body tilted off it
-			LeftHip = V(15 + 55 * s), LeftKnee = V(-30 - 60 * math.max(0, -s)),
-			RightHip = V(15 - 55 * s), RightKnee = V(-30 - 60 * math.max(0, s)),
-			LeftShoulder = V(-50 * s, 0, -10), LeftElbow = V(60),
+			Root = V(-18, -10, 34), Waist = V(-6, 8 * s, -10), Neck = V(12, -10, -18),
+			LeftHip = V(25 + 65 * s, 0, 10), LeftKnee = V(-25 - 85 * math.max(0, -s) - 20 * math.abs(c)),
+			RightHip = V(25 - 65 * s, 0, 18), RightKnee = V(-25 - 85 * math.max(0, s) - 20 * math.abs(c)),
+			LeftShoulder = V(-65 * s, 0, -18), LeftElbow = V(85),
 		}
 		if not rig.hasIK then
-			p.RightShoulder, p.RightElbow = V(20, 0, 80), V(30) -- hand on the wall without IK
+			p.RightShoulder, p.RightElbow = V(25, 0, 85), V(25) -- hand on the wall without IK
 		end
-		return T(if side < 0 then mirror(p) else p, 1, Vector3.zero, 9, 0.7)
+		local dir = if side < 0 then -1 else 1
+		return T(if dir < 0 then mirror(p) else p, 1, V(0.7 * dir, -0.3, 0), 10, 0.7)
 	elseif pose == "Climb" then
 		local p: Angles = {
 			Root = V(-8), Neck = V(25),
@@ -312,20 +322,54 @@ local function makeIK(hum: Humanoid, kind: Enum.IKControlType, chainRoot: Instan
 	return { ctl = ik, target = target, w = 0 }
 end
 
+-- The joint that drives `partName`. Prefers an active AnimationConstraint (newer avatar joints),
+-- matched by name or by the part it moves, then an enabled Motor6D.
+local function findJoint(char: Model, name: string, partName: string): Instance?
+	local motor: Instance? = nil
+	for _, d in char:GetDescendants() do
+		if d:IsA("AnimationConstraint") and d.Enabled then
+			local a1 = d.Attachment1
+			if d.Name == name or (a1 and a1.Parent and a1.Parent.Name == partName) then return d end
+		elseif d:IsA("Motor6D") and d.Name == name and d.Enabled ~= false then
+			motor = d
+		end
+	end
+	return motor
+end
+
+local warned: { [Model]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local function skip(char: Model, why: string): nil
+	if not warned[char] then
+		warned[char] = true
+		warn(string.format("[ElemenTag] no custom animations for %s: %s", char.Name, why))
+	end
+	return nil
+end
+
 local function buildRig(char: Model): any
 	local hum = char:FindFirstChildOfClass("Humanoid")
 	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not hum or not root or hum.RigType ~= Enum.HumanoidRigType.R15 then return nil end
-	local joints: { [string]: JointState } = {}
-	for name, partName in JOINTS do
-		local part = char:FindFirstChild(partName)
-		local motor = part and part:FindFirstChild(name)
-		if not (motor and motor:IsA("Motor6D")) then return nil end
-		joints[name] = { motor = motor, ang = Vector3.zero, angV = Vector3.zero, w = 0, wV = 0 }
+	if not hum or not root then return nil end -- still loading
+	if hum.RigType ~= Enum.HumanoidRigType.R15 then
+		return skip(char, "avatar is R6. Set Game Settings > Avatar > Avatar Type to R15")
 	end
 	for _, n in { "LeftHand", "RightHand", "LeftFoot", "RightFoot", "UpperTorso", "Head" } do
-		if not char:FindFirstChild(n) then return nil end
+		if not char:FindFirstChild(n) then return nil end -- still loading
 	end
+	local joints: { [string]: JointState } = {}
+	local kinds = {}
+	for name, partName in JOINTS do
+		local motor = findJoint(char, name, partName)
+		if not motor then
+			if char:FindFirstChild(partName) then return skip(char, "found no joint for " .. partName) end
+			return nil
+		end
+		kinds[motor.ClassName] = true
+		joints[name] = { motor = motor, ang = Vector3.zero, angV = Vector3.zero, w = 0, wV = 0, base = CFrame.identity, out = nil }
+	end
+	local kindList = {}
+	for k in kinds do table.insert(kindList, k) end
+	print(string.format("[ElemenTag] animating %s (%s joints)", char.Name, table.concat(kindList, "+")))
 
 	-- IK: hands (walls, ledges, reaching for a tag), feet (uneven ground), head (look at the threat)
 	local ik: { [string]: IKEntry } = {}
@@ -584,6 +628,9 @@ local function update(rig: any, dt: number)
 		local shoulder = char:FindFirstChild(if side > 0 then "RightUpperArm" else "LeftUpperArm") :: BasePart
 		local hit = ray(rig, shoulder.Position, rv * side * 5)
 		if hit then hand[name] = hit.Position + hit.Normal * 0.35 + look * 1.0 + up * 0.6 end
+	elseif pose == "Slide" and floor then
+		-- back hand drags on the floor behind the hip
+		hand.RightHand = floor.Position + rv * 1.6 - look * 1.2 + up * 0.25
 	elseif pose == "Climb" then
 		for i, name in { "LeftHand", "RightHand" } do
 			local shoulder = char:FindFirstChild(if i == 1 then "LeftUpperArm" else "RightUpperArm") :: BasePart
@@ -642,10 +689,14 @@ local function update(rig: any, dt: number)
 	local breathe = math.sin(now * 1.7) * 1.4 * idle
 	for name, j in rig.joints do
 		local m = j.motor
+		-- the animation's value this frame; if the Animator skipped this joint, Transform still holds
+		-- our last output, so fall back to the last real animation value instead of stacking on it
+		local cur = m.Transform :: CFrame
+		if j.out and cur == j.out then cur = j.base else j.base = cur end
 		local w = math.clamp(j.w, 0, 1)
 		local poseCF = rot(j.ang)
 		if name == "Root" then poseCF = CFrame.new(rig.pos) * poseCF end
-		local t = if w > 0.001 then m.Transform:Lerp(poseCF, w) else m.Transform
+		local t = if w > 0.001 then cur:Lerp(poseCF, w) else cur
 		if name == "Root" then
 			-- whole-body layers, applied in the hip frame
 			local pre = CFrame.new(0, -rig.drop - 0.8 * squash, 0)
@@ -674,6 +725,7 @@ local function update(rig: any, dt: number)
 			t *= rot(V(30 * squash))
 		end
 		m.Transform = t
+		j.out = t
 	end
 
 	-- 8. particles and motion trails, tied to the same pose
@@ -722,8 +774,17 @@ function AnimationController.init(remotes: Folder)
 			if not char.Parent or not rig.root.Parent then
 				destroyRig(rig)
 				rigs[char] = nil
+				warned[char] = nil
 			else
 				update(rig, dt)
+			end
+		end
+	end)
+	-- write the final pose once more right before rendering, in case anything touched it after us
+	RunService.PreRender:Connect(function()
+		for _, rig in rigs do
+			for _, j in rig.joints do
+				if j.out then j.motor.Transform = j.out end
 			end
 		end
 	end)
