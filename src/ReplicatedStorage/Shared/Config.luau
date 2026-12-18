@@ -78,7 +78,7 @@ Config.Elements = {
 		Desc = "Shatter the air: everyone near you is slowed." },
 	Wind = { Color = Color3.fromRGB(150, 255, 170), Icon = "🌪", Ability = "Cyclone Leap", Cooldown = 7,
 		Desc = "Launch skyward and glide on the updraft." },
-	Earth = { Color = Color3.fromRGB(205, 145, 85), Icon = "🪨", Ability = "Tectonic Pillar", Cooldown = 8,
+	Earth = { Color = Color3.fromRGB(205, 145, 85), Icon = "⛰", Ability = "Tectonic Pillar", Cooldown = 8,
 		Desc = "Erupt a stone pillar under you. It stays: wall-run on it or hide behind it." },
 	Storm = { Color = Color3.fromRGB(190, 120, 255), Icon = "⚡", Ability = "Thunder Blink", Cooldown = 6,
 		Desc = "Teleport forward in a crack of lightning, jolting anyone where you land." },

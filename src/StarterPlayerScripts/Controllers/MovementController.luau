@@ -26,7 +26,7 @@ local MovementController = {
 	AbilityCooldown = 1,
 	Pose = "Run", -- Run | Slide | Dash | WallRun | Glide | Flip | Climb | Vault | Mantle | Cast
 	PoseSeq = 0, -- bumps on every flip/cast so back-to-back ones replay
-	PoseSide = 0, -- WallRun: 1 wall on right, -1 left. Dash: 0 fwd, 1 right, -1 left, 2 back. Flip: 0 front, 2 back, ±1 cartwheel
+	PoseSide = 0, -- WallRun: 1 wall on right, -1 left. Dash: 0 fwd, 1 right, -1 left, 2 back, 3 Fire ability. Flip: 0 front, 2 back, ±1 cartwheel
 	Event = Instance.new("BindableEvent"), -- fires (kind, info) for sounds and combos
 }
 
@@ -41,6 +41,7 @@ local state = "Run" -- Run | Slide | Dash | WallRun | Climb | Vault | Mantle
 local stateTimer = 0
 local slideSpeed, slideDir = 0, Vector3.zAxis
 local dashDir, dashSpeed, dashSide = Vector3.zAxis, M.DashSpeed, 0
+local fireDash = false -- the current dash is Fire's ability (animated as a fire form, pose side 3)
 local wallNormal, wallDir, wallSide = Vector3.xAxis, Vector3.zAxis, 1
 local climbNormal = Vector3.zAxis
 local ledgeTop, ledgeDir = Vector3.zero, Vector3.zAxis
@@ -180,6 +181,7 @@ local function dash(dir: Vector3, spd: number, time: number, side: number)
 	local r = root :: BasePart
 	if state == "Slide" then endSlide() end
 	dashDir, dashSpeed, dashSide, stateTimer = dir, spd, side, time
+	fireDash = false
 	setState("Dash")
 	flipUntil = 0
 	fovBoost = if side == 0 then 14 else 8
@@ -293,6 +295,8 @@ local function useAbility()
 	local payload = nil
 	if name == "Fire" then
 		dash(look, math.max(speed + 35, 75), 0.45, 0)
+		fireDash = true
+		MovementController.PoseSeq += 1
 	else
 		if state == "Slide" then endSlide() elseif state ~= "Run" then toRun() end
 		flipUntil = 0
@@ -521,7 +525,7 @@ local function step(dt: number)
 	elseif state == "WallRun" then
 		side = wallSide
 	elseif state == "Dash" then
-		side = dashSide
+		side = if fireDash then 3 else dashSide
 	end
 	MovementController.Pose, MovementController.PoseSide = pose, side
 	if pose ~= sentPose or MovementController.PoseSeq ~= sentSeq or side ~= sentSide then
